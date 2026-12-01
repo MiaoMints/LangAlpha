@@ -54,6 +54,32 @@ class TestQuoteStamp:
         assert _epoch_ms("1764572403") == 1764572403000
         assert _epoch_ms(1764572403) == 1764572403000
 
+    def test_a_stamp_already_in_millis_is_not_scaled_twice(self):
+        # Some gateways answer epoch milliseconds. Scaling that again would put
+        # the quote in the year 57000, far past the session the monitor checks.
+        assert _epoch_ms(1764572403000) == 1764572403000
+        assert _epoch_ms("1764572403000") == 1764572403000
+        assert _epoch_ms(100000000000) == 100000000000
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "inf",
+            "-inf",
+            "1e309",
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            "nan",
+            1764572403000000,
+            1e16,
+        ],
+    )
+    def test_an_unusable_stamp_is_none_not_an_overflow(self, raw):
+        # A broken upstream used to reach int() with infinity and raise
+        # OverflowError, and a value past the millis ceiling has no real date.
+        assert _epoch_ms(raw) is None
+
     @pytest.mark.parametrize("raw", ["-", 0, None, "", "abc", -5])
     def test_a_missing_eastmoney_stamp_is_none(self, raw):
         assert _epoch_ms(raw) is None

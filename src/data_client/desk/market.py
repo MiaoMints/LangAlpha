@@ -13,6 +13,7 @@ OKX private trade, brokers) are not called.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 _eastmoney_bars_down = False
 
 _SH = ZoneInfo("Asia/Shanghai")
+# 1e11 seconds is the year 5138, so a stamp at or past it is already in
+# milliseconds; 1e15 ms is the year 33658, past it nothing is a real quote.
+_EPOCH_MS_THRESHOLD = 1e11
+_MAX_EPOCH_MS = 1e15
 _HK = ZoneInfo("Asia/Hong_Kong")
 _CN_INDEX = {
     "000001.SH", "000016.SH", "000300.SH", "000688.SH", "000905.SH", "000852.SH",
@@ -107,12 +112,22 @@ def _quote_ms(text: Any, zone: ZoneInfo) -> int | None:
 
 
 def _epoch_ms(value: Any) -> int | None:
-    """A vendor's Unix-seconds field as epoch ms, or None when it is not a
-    positive number. Eastmoney answers ``-`` for a symbol without a trade."""
-    seconds = _num(value)
-    if seconds is None or seconds <= 0:
+    """A vendor's Unix timestamp as epoch ms, or None when it is unusable.
+
+    Eastmoney answers ``-`` for a symbol without a trade, and a broken upstream
+    can answer ``inf`` or ``1e309``; both must reach the monitor as None rather
+    than raising on the way to an int. Some gateways already send milliseconds,
+    so a value past the seconds ceiling is taken as-is instead of being scaled
+    a second time, and anything past the milliseconds ceiling is rejected.
+    """
+    number = _num(value)
+    if number is None or not math.isfinite(number) or number <= 0:
         return None
-    return int(seconds * 1000)
+    if number >= _MAX_EPOCH_MS:
+        return None
+    if number >= _EPOCH_MS_THRESHOLD:
+        return int(number)
+    return int(number * 1000)
 
 
 def _ms(text: str, zone: ZoneInfo) -> int | None:
