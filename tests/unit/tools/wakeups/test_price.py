@@ -274,7 +274,9 @@ def _refusal(price: dict) -> str:
         (
             {"symbol": "123456", "below": 140},
             "- 123456 below 140: a bare number names no market; add its exchange suffix,"
-            " as in 600519.SH, 830799.BJ, 0700.HK, 7203.T, 005930.KS or 2330.TW.",
+            " as in 600519.SH, 830799.BJ, 0700.HK, 7203.T, 005930.KS or 2330.TW."
+            " A-share indices need it too: 000001.SH is the Shanghai Composite while"
+            " 000001.SZ is Ping An Bank, and 000300.SH is the CSI 300.",
         ),
     ],
 )

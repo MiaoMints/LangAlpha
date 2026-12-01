@@ -85,6 +85,36 @@ def _num(value: Any) -> float | None:
     return number
 
 
+def _quote_ms(text: Any, zone: ZoneInfo) -> int | None:
+    """A vendor's quote stamp as epoch ms, or None when it cannot be read.
+
+    Tencent prints A-share quotes as ``YYYYMMDDHHMMSS`` and Hong Kong ones as
+    ``YYYY/MM/DD HH:MM:SS``, both in the venue's own zone. The stamp is what
+    tells the price monitor the quote is today's, so an unreadable one is None
+    rather than a guess.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    digits = raw.replace("/", "").replace("-", "").replace(":", "").replace(" ", "")
+    if len(digits) != 14 or not digits.isdigit():
+        return None
+    try:
+        stamp = datetime.strptime(digits, "%Y%m%d%H%M%S").replace(tzinfo=zone)
+    except ValueError:
+        return None
+    return int(stamp.timestamp() * 1000)
+
+
+def _epoch_ms(value: Any) -> int | None:
+    """A vendor's Unix-seconds field as epoch ms, or None when it is not a
+    positive number. Eastmoney answers ``-`` for a symbol without a trade."""
+    seconds = _num(value)
+    if seconds is None or seconds <= 0:
+        return None
+    return int(seconds * 1000)
+
+
 def _ms(text: str, zone: ZoneInfo) -> int | None:
     raw = text.strip()
     for fmt, width in (("%Y-%m-%d %H:%M", 16), ("%Y-%m-%d", 10), ("%Y%m%d%H%M", 12)):
@@ -229,6 +259,10 @@ class DeskMarketSource:
         name = (fields[1] or "").strip() or None
         canonical = symbol.upper().lstrip("^")
         asset = "index" if canonical in _CN_INDEX or canonical in {"HSI.HK", "HSI"} else "equity"
+        # Field 30 is the quote's own clock, in the venue's zone. The price
+        # monitor refuses a non-US row without it, so a missing stamp must be
+        # visible here rather than read as a fresh quote.
+        as_of = _quote_ms(fields[30] if len(fields) > 30 else None, _HK if kind == "hk" else _SH)
         return {
             "symbol": symbol,
             "name": name,
@@ -243,6 +277,8 @@ class DeskMarketSource:
             "high": _num(fields[33]),
             "low": _num(fields[34]),
             "volume": int(volume) if volume is not None else None,
+            "as_of": as_of,
+            "last_trade_at": as_of,
         }
 
     async def _eastmoney_snapshot(self, symbol: str) -> dict[str, Any] | None:
@@ -250,7 +286,7 @@ class DeskMarketSource:
         secid = f"{'1' if market == 'SH' else '0'}.{code}"
         response = await self._direct.get(
             "https://push2.eastmoney.com/api/qt/stock/get",
-            params={"secid": secid, "fields": "f43,f44,f45,f46,f47,f58,f60,f169,f170"},
+            params={"secid": secid, "fields": "f43,f44,f45,f46,f47,f58,f60,f86,f169,f170"},
             headers={**_HEADERS, "Referer": "https://quote.eastmoney.com/"},
         )
         if response.status_code != 200:
@@ -280,6 +316,8 @@ class DeskMarketSource:
             "high": (None if not _num(data.get("f44")) else _num(data.get("f44")) / 100),
             "low": (None if not _num(data.get("f45")) else _num(data.get("f45")) / 100),
             "volume": int(_num(data.get("f47")) or 0) or None,
+            "as_of": _epoch_ms(data.get("f86")),
+            "last_trade_at": _epoch_ms(data.get("f86")),
         }
 
     async def _binance_bars(self, symbol: str, interval: str, start: str | None, end: str | None, limit: int) -> list[dict[str, Any]]:

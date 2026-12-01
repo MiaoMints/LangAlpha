@@ -39,6 +39,21 @@ export function isPriceTriggerConfig(v: unknown): v is PriceTriggerConfig {
   );
 }
 
+/** The mark a target's price is shown in. A-shares quote in CNY, and an
+ *  index has no currency of its own, so only a US listing keeps the dollar. */
+export function priceMark(symbol: string, isIndex: boolean): string {
+  const name = normalizeSymbol(symbol);
+  if (isIndex || INDEX_NAMES.has(name) || name.startsWith('^')) return '';
+  if (/\.(SH|SS|SZ)$/.test(name)) return '\u00a5';
+  if (/\.HK$/.test(name)) return 'HK$';
+  return '$';
+}
+
+function priceWithMark(symbol: string, value: string): string {
+  const mark = priceMark(symbol, false);
+  return mark ? `${mark}${value}` : value;
+}
+
 export function formatPriceTrigger(triggerConfig: PriceTriggerConfig | null | undefined, t: TFunction): string {
   if (!triggerConfig || !isPriceTriggerConfig(triggerConfig)) return t('automation.price.alert');
   const symbol = triggerConfig.symbol || '???';
@@ -47,9 +62,9 @@ export function formatPriceTrigger(triggerConfig: PriceTriggerConfig | null | un
   const value = Number(condition.value).toFixed(2);
   switch (condition.type) {
     case 'price_above':
-      return t('automation.price.above', { symbol, price: `$${value}` });
+      return t('automation.price.above', { symbol, price: priceWithMark(symbol, value) });
     case 'price_below':
-      return t('automation.price.below', { symbol, price: `$${value}` });
+      return t('automation.price.below', { symbol, price: priceWithMark(symbol, value) });
     case 'pct_change_above':
     case 'pct_change_below':
       return t(condition.reference === 'day_open' ? 'automation.price.moveFromOpen' : 'automation.price.moveFromClose', {
@@ -81,6 +96,16 @@ export const INDEX_SYMBOLS: ReadonlyArray<{ symbol: string; name: string }> = [
   { symbol: 'NDX', name: 'Nasdaq 100' },
   { symbol: 'RUT', name: 'Russell 2000' },
   { symbol: 'VIX', name: 'CBOE Volatility Index' },
+  // A-shares: the name carries both scripts so 000300 / \u6caa\u6df1300 / \u4e0a\u8bc1 all hit.
+  { symbol: '000001.SH', name: '\u4e0a\u8bc1\u6307\u6570 Shanghai Composite' },
+  { symbol: '000016.SH', name: '\u4e0a\u8bc150 SSE 50' },
+  { symbol: '000300.SH', name: '\u6caa\u6df1300 CSI 300' },
+  { symbol: '000688.SH', name: '\u79d1\u521b50 STAR 50' },
+  { symbol: '000905.SH', name: '\u4e2d\u8bc1500 CSI 500' },
+  { symbol: '000852.SH', name: '\u4e2d\u8bc11000 CSI 1000' },
+  { symbol: '399001.SZ', name: '\u6df1\u8bc1\u6210\u6307 Shenzhen Component' },
+  { symbol: '399006.SZ', name: '\u521b\u4e1a\u677f\u6307 ChiNext' },
+  { symbol: '399673.SZ', name: '\u521b\u4e1a\u677f50 ChiNext 50' },
 ];
 
 /** Index quotes come back keyed by the provider's legacy spelling, which is

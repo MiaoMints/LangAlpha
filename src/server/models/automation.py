@@ -91,8 +91,16 @@ class RetriggerConfig(BaseModel):
 # Display-style aliases → canonical bare symbols
 _DISPLAY_ALIASES: dict[str, str] = {"GSPC": "SPX", "IXIC": "COMP"}
 
-# Canonical bare symbols that are indices (for auto-detection)
-_INDEX_SYMBOLS: set[str] = {"SPX", "DJI", "COMP", "NDX", "RUT", "VIX"}
+# Canonical bare symbols that are indices (for auto-detection). A-shares
+# spell their index and stock codes apart by the venue suffix, so the code
+# alone never says which; the full ``000300.SH`` form does. The set mirrors
+# ``src/data_client/desk/market.py:_CN_INDEX`` so a target the feed prices as
+# an index is also read as one here.
+_INDEX_SYMBOLS: set[str] = {
+    "SPX", "DJI", "COMP", "NDX", "RUT", "VIX",
+    "000001.SH", "000016.SH", "000300.SH", "000688.SH", "000905.SH", "000852.SH",
+    "399001.SZ", "399006.SZ", "399673.SZ",
+}
 
 
 def bare_alert_listing(symbol: str) -> tuple[str, MarketType]:
