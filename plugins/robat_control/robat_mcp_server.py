@@ -942,6 +942,12 @@ def notify_telegram(text: str, chat_id: str | None = None) -> _OUT_NOTIFY:
     be told about. The operator reads this on the same account the bot forwards
     signals from.
 
+    This is the Telegram channel. It also mirrors every message to the
+    operator's WeChat through PushPlus on the server side, but when the only
+    goal is to reach the operator's WeChat (or a push was requested without
+    naming a channel), call notify_pushplus instead: it is the default push
+    tool and needs no chat id.
+
     Args:
         text: The message body, plain text, at most 4000 characters.
         chat_id: Optional target id or username. Defaults to the operator's own
@@ -956,6 +962,43 @@ def notify_telegram(text: str, chat_id: str | None = None) -> _OUT_NOTIFY:
     if chat_id:
         body["chat_id"] = chat_id
     return _envelope(_call("POST", "/notify/telegram", body=body))
+
+
+@mcp.tool()
+def notify_pushplus(
+    text: str,
+    title: str | None = None,
+    template: str | None = None,
+) -> _OUT_NOTIFY:
+    """Push a message straight to the operator's own WeChat through PushPlus.
+
+    This is the operator's default push channel: the message lands in their
+    personal WeChat through the "pushplus" service account. Nothing goes to the
+    exchange and no bot token is involved, so no confirm is needed. Whenever the
+    user asks for a reminder, a daily review, an alert or a notification inside
+    an automation, use this tool first. Call notify_telegram only when the user
+    explicitly wants Telegram, or wants both channels; note that notify_telegram
+    already mirrors to WeChat as well, so for WeChat alone prefer this one.
+
+    Args:
+        text: The message body, plain text, at most 20000 characters.
+        title: Optional short heading, at most 60 characters. Defaults to the
+            first line of the body, then to the configured title.
+        template: Optional PushPlus template: txt, html, json or markdown.
+            Defaults to the configured template (usually txt).
+
+    Returns:
+        dict: {count, data, source}. data carries {ok, code, chars}. On error:
+        {error, detail} - not_configured means PUSHPLUS_TOKEN is empty,
+        upstream_error carries a safe {error, code} classification and never the
+        token or the upstream text.
+    """
+    body: dict[str, Any] = {"text": text}
+    if title:
+        body["title"] = title
+    if template:
+        body["template"] = template
+    return _envelope(_call("POST", "/notify/pushplus", body=body))
 
 
 if __name__ == "__main__":
