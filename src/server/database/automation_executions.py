@@ -409,6 +409,27 @@ async def count_executions(automation_id: str) -> int:
             return (await cur.fetchone())[0]
 
 
+async def count_executions_on_thread(automation_id: str, thread_id: str) -> int:
+    """How many firings of an automation have run on one thread.
+
+    Counts every row that names the thread, whatever its status: a firing
+    that failed or was skipped still occupied a turn of that conversation,
+    and re-counting it as "not yet used" would let a broken firing hold the
+    rotation open forever. Answering from the table (not from a counter on
+    the automation row) keeps the count correct across restarts, and the
+    row's own ``conversation_thread_id`` is written before the turn starts,
+    so the current firing is included and a crash cannot lose it.
+    """
+    async with get_db_connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("""
+                SELECT COUNT(*) FROM automation_executions
+                WHERE automation_id = %s
+                  AND conversation_thread_id = %s
+            """, (automation_id, thread_id))
+            return (await cur.fetchone())[0]
+
+
 # =============================================================================
 # Waiting for a busy thread
 # =============================================================================

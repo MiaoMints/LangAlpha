@@ -492,6 +492,36 @@ def _should_prune_previous_threads(automation: Dict[str, Any]) -> bool:
     return bool(metadata.get("prune_previous_threads"))
 
 
+#: Bounds for ``metadata.rotate_after_turns``. One turn is meaningless (that is
+#: the default behaviour: a new thread every firing), and an unbounded value
+#: would let one conversation grow without limit, which the rotation exists to
+#: prevent. Both ends are scheduling limits, not trading rules.
+_MIN_ROTATE_AFTER_TURNS = 2
+_MAX_ROTATE_AFTER_TURNS = 100
+
+
+def _rotate_after_turns(automation: Dict[str, Any]) -> Optional[int]:
+    """How many turns one thread serves before a 'new' automation rotates.
+
+    None means "keep the old behaviour: a new thread every firing". The setting
+    applies only to a ``new`` automation that prunes previous threads — the
+    combination where rotation is meaningful, because the old thread is
+    deleted as the new one starts. ``bool`` is rejected explicitly: ``True``
+    is an ``int`` in Python and must not read as "every turn".
+    """
+    metadata = automation.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    if not _should_prune_previous_threads(automation):
+        return None
+    raw = metadata.get("rotate_after_turns")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if raw < _MIN_ROTATE_AFTER_TURNS or raw > _MAX_ROTATE_AFTER_TURNS:
+        return None
+    return raw
+
+
 async def _active_prune_busy(
     automation_id: str, execution_id: str
 ) -> Optional[Dict[str, Any]]:
@@ -761,15 +791,99 @@ class AutomationExecutor:
             )
         return deleted
 
+    async def _reusable_rotation_thread(
+        self, automation: Dict[str, Any], workspace_id: str, limit: int
+    ) -> Optional[str]:
+        """The thread a rotating automation should keep using, or None.
+
+        The thread qualifies only when all of these hold: it is recorded on
+        the automation, it still exists in the automation's own workspace for
+        the same user (a deleted or moved thread cannot be continued), and it
+        has served fewer than ``limit`` firings. Anything else means this
+        firing opens the next thread.
+        """
+        recorded = automation.get("conversation_thread_id")
+        if not recorded:
+            return None
+        thread_id = str(recorded)
+        try:
+            from src.server.database.conversation import get_thread_auth_meta
+
+            meta = await get_thread_auth_meta(thread_id)
+        except Exception as error:  # noqa: BLE001 - a failed lookup rotates, never crashes
+            logger.warning(
+                f"[AUTOMATION_EXEC] Rotation thread lookup failed, starting a new "
+                f"thread: automation_id={automation.get('automation_id')} "
+                f"thread_id={thread_id} error={error}"
+            )
+            return None
+        if meta is None:
+            logger.info(
+                f"[AUTOMATION_EXEC] Rotation thread is gone, starting a new thread: "
+                f"automation_id={automation.get('automation_id')} thread_id={thread_id}"
+            )
+            return None
+        if (
+            str(meta["workspace_id"]) != str(workspace_id)
+            or str(meta["user_id"]) != str(automation["user_id"])
+        ):
+            logger.info(
+                f"[AUTOMATION_EXEC] Rotation thread is not in the automation's "
+                f"workspace, starting a new thread there: "
+                f"automation_id={automation.get('automation_id')} thread_id={thread_id}"
+            )
+            return None
+        try:
+            served = await exec_db.count_executions_on_thread(
+                str(automation["automation_id"]), thread_id
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.warning(
+                f"[AUTOMATION_EXEC] Rotation turn count failed, starting a new "
+                f"thread: automation_id={automation.get('automation_id')} "
+                f"thread_id={thread_id} error={error}"
+            )
+            return None
+        if served >= limit:
+            logger.info(
+                f"[AUTOMATION_EXEC] Rotation limit reached, starting a new thread: "
+                f"automation_id={automation.get('automation_id')} "
+                f"thread_id={thread_id} served={served} limit={limit}"
+            )
+            return None
+        logger.debug(
+            f"[AUTOMATION_EXEC] Reusing rotation thread: "
+            f"automation_id={automation.get('automation_id')} "
+            f"thread_id={thread_id} served={served} limit={limit}"
+        )
+        return thread_id
+
     async def _resolve_thread(
         self, automation: Dict[str, Any], place: _Place, workspace_id: str
     ) -> str:
         """The pinned thread ``place`` continues, else a new titled one, which
-        'continue' pins in place of any pin the run left behind."""
+        'continue' pins in place of any pin the run left behind.
+
+        A ``new`` automation that opted into both pruning and
+        ``metadata.rotate_after_turns`` reuses one thread for that many turns
+        before opening the next one; the old thread is pruned as the new one
+        lands, so the sidebar still shows a single conversation.
+        """
         if place.thread_id is not None:
             return place.thread_id
+        rotate_limit = _rotate_after_turns(automation)
+        if rotate_limit is not None:
+            reusable = await self._reusable_rotation_thread(
+                automation, workspace_id, rotate_limit
+            )
+            if reusable is not None:
+                return reusable
         thread_id = str(uuid4())
-        if automation.get("thread_strategy") == "continue":
+        if automation.get("thread_strategy") == "continue" or rotate_limit is not None:
+            # 'continue' pins the thread it starts. A rotating automation pins
+            # it too: the next firing counts this thread's turns from the
+            # executions table, and the pin survives that firing dying before
+            # its run row names the thread.
             await auto_db.update_automation(
                 str(automation["automation_id"]), automation["user_id"],
                 conversation_thread_id=thread_id,
