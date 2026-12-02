@@ -2,16 +2,20 @@
 
 Covers the opt-in shape (``thread_strategy='new'`` +
 ``metadata.prune_previous_threads`` + ``metadata.rotate_after_turns``), the
-fallback when the recorded thread is gone or already full, and the untouched
-default behaviour for every value that does not opt in.
+fallback when the recorded thread is gone or already full, the untouched
+default behaviour for every value that does not opt in, and the fail-closed
+contract on the re-read that guards against a stale scheduler snapshot.
 """
 
-import pytest
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
+
+import pytest
 
 from src.server.services import automation_executor as ex_mod
 from src.server.services.automation_executor import (
     AutomationExecutor,
+    RotationRefreshFailed,
     _Place,
     _rotate_after_turns,
 )
@@ -20,6 +24,7 @@ _AID = "8e67b587-5a32-4bcf-bdef-8f722defd7f2"
 _USER = "user-1"
 _WS = "e9407665-5bdb-47a4-b203-781d24838c16"
 _OLD = "11111111-1111-1111-1111-111111111111"
+_NEWER = "33333333-3333-3333-3333-333333333333"
 
 
 def _automation(**overrides):
@@ -37,6 +42,17 @@ def _rotating(turns, **overrides):
         metadata={"prune_previous_threads": True, "rotate_after_turns": turns},
         **overrides,
     )
+
+
+def _db_row(**overrides):
+    """A row as ``get_automation`` returns it, i.e. the persisted state."""
+    return {
+        "automation_id": _AID,
+        "user_id": _USER,
+        "thread_strategy": "new",
+        "metadata": {"prune_previous_threads": True, "rotate_after_turns": 4},
+        **overrides,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -71,11 +87,16 @@ def test_rotate_after_turns_needs_a_pruning_new_automation():
 
 
 # ---------------------------------------------------------------------------
-# Choosing the thread
+# Fixture
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def env():
-    """Patch the lookups _resolve_thread depends on and record what it does."""
+    """Patch the lookups _resolve_thread depends on and record what it does.
+
+    ``get_automation`` defaults to a row with rotation enabled and no thread
+    yet, which is the state a fresh rotating automation is in. Tests that need
+    a different persisted state override it with ``db_says``.
+    """
     ex = AutomationExecutor.get_instance()
     created: list[str] = []
     pruned: list[tuple[str, str]] = []
@@ -94,7 +115,7 @@ def env():
         new=AsyncMock(side_effect=lambda *a, **kw: pinned.append(kw["conversation_thread_id"])),
     ), patch.object(
         ex_mod.auto_db, "get_automation",
-        new=AsyncMock(return_value=None),
+        new=AsyncMock(return_value=_db_row()),
     ), patch(
         "src.server.database.conversation.get_thread_auth_meta",
         new=AsyncMock(return_value={"workspace_id": _WS, "user_id": _USER}),
@@ -102,15 +123,29 @@ def env():
         yield ex, created, pruned, pinned
 
 
+@contextmanager
+def db_says(row=None, *, raises=None):
+    """Make the re-read return ``row`` (or raise ``raises``)."""
+    if raises is not None:
+        mock = AsyncMock(side_effect=raises)
+    else:
+        mock = AsyncMock(return_value=row)
+    with patch.object(ex_mod.auto_db, "get_automation", new=mock):
+        yield mock
+
+
 def _place():
     return _Place({"workspace_id": _WS}, None)
 
 
+# ---------------------------------------------------------------------------
+# Choosing the thread
+# ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_rotation_reuses_the_thread_for_the_first_n_turns(env):
     ex, created, pruned, pinned = env
     for served in (0, 1, 2, 3):
-        with patch.object(
+        with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
             ex_mod.exec_db, "count_executions_on_thread",
             new=AsyncMock(return_value=served),
         ):
@@ -126,7 +161,7 @@ async def test_rotation_reuses_the_thread_for_the_first_n_turns(env):
 @pytest.mark.asyncio
 async def test_rotation_opens_a_new_thread_once_the_limit_is_reached(env):
     ex, created, pruned, pinned = env
-    with patch.object(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread",
         new=AsyncMock(return_value=4),
     ):
@@ -142,7 +177,7 @@ async def test_rotation_opens_a_new_thread_once_the_limit_is_reached(env):
 @pytest.mark.asyncio
 async def test_rotation_starts_fresh_when_nothing_is_recorded(env):
     ex, created, pruned, pinned = env
-    with patch.object(
+    with db_says(_db_row()), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=0)
     ):
         thread_id = await ex._resolve_thread(_rotating(4), _place(), _WS)
@@ -154,7 +189,7 @@ async def test_rotation_starts_fresh_when_nothing_is_recorded(env):
 async def test_rotation_falls_back_when_the_thread_is_gone(env):
     """A deleted thread must not be continued: open a new one instead."""
     ex, created, pruned, pinned = env
-    with patch.object(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
     ), patch(
         "src.server.database.conversation.get_thread_auth_meta",
@@ -171,7 +206,7 @@ async def test_rotation_falls_back_when_the_thread_is_gone(env):
 @pytest.mark.asyncio
 async def test_rotation_falls_back_when_the_thread_moved_away(env):
     ex, created, pruned, pinned = env
-    with patch.object(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
     ), patch(
         "src.server.database.conversation.get_thread_auth_meta",
@@ -188,7 +223,7 @@ async def test_rotation_falls_back_when_the_thread_moved_away(env):
 async def test_rotation_falls_back_when_the_count_fails(env):
     """An unreadable count rotates rather than risking an endless thread."""
     ex, created, pruned, pinned = env
-    with patch.object(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread",
         new=AsyncMock(side_effect=RuntimeError("db down")),
     ):
@@ -200,9 +235,9 @@ async def test_rotation_falls_back_when_the_count_fails(env):
 
 
 @pytest.mark.asyncio
-async def test_rotation_falls_back_when_the_lookup_fails(env):
+async def test_rotation_falls_back_when_the_thread_lookup_fails(env):
     ex, created, pruned, pinned = env
-    with patch(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch(
         "src.server.database.conversation.get_thread_auth_meta",
         new=AsyncMock(side_effect=RuntimeError("boom")),
     ):
@@ -233,7 +268,7 @@ async def test_without_rotation_a_new_thread_is_made_every_turn(env, bad):
     assert created == [thread_id]
     assert pruned == [(_AID, thread_id)]
     assert pinned == [], "the pre-existing behaviour never repins"
-    counter.assert_not_called(), "no rotation means no per-thread counting"
+    counter.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -264,7 +299,7 @@ async def test_reverse_probe_without_the_guard_every_turn_rotates(env):
     first call already opens a new thread.
     """
     ex, created, pruned, pinned = env
-    with patch.object(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=999)
     ):
         thread_id = await ex._resolve_thread(
@@ -277,31 +312,17 @@ async def test_reverse_probe_without_the_guard_every_turn_rotates(env):
 # ---------------------------------------------------------------------------
 # The scheduler's snapshot is stale by the time admission clears
 # ---------------------------------------------------------------------------
-def _fresh_row(**overrides):
-    """A DB row as get_automation would return it after a pin was written."""
-    return {
-        "automation_id": _AID,
-        "user_id": _USER,
-        "thread_strategy": "new",
-        "metadata": {"prune_previous_threads": True, "rotate_after_turns": 4},
-        **overrides,
-    }
-
-
 @pytest.mark.asyncio
 async def test_stale_snapshot_still_reuses_the_thread_the_db_records(env):
     """The snapshot has no thread, but DB says one was just pinned: reuse it.
 
-    Without the refresh this exact shape opens a new thread and prunes the one
+    Without the re-read this exact shape opens a new thread and prunes the one
     the previous firing is still using — the race the review caught.
     """
     ex, created, pruned, pinned = env
     snapshot = _rotating(4)  # conversation_thread_id is absent
-    fresh = _fresh_row(conversation_thread_id=_OLD)
 
-    with patch.object(
-        ex_mod.auto_db, "get_automation", new=AsyncMock(return_value=fresh)
-    ), patch.object(
+    with db_says(_db_row(conversation_thread_id=_OLD)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
     ):
         thread_id = await ex._resolve_thread(snapshot, _place(), _WS)
@@ -320,68 +341,98 @@ async def test_stale_snapshot_naming_an_old_full_thread_uses_the_newer_one(env):
     continue *that* one instead of rotating early.
     """
     ex, created, pruned, pinned = env
-    newer = "33333333-3333-3333-3333-333333333333"
     snapshot = _rotating(4, conversation_thread_id=_OLD)
-    fresh = _fresh_row(conversation_thread_id=newer)
 
-    with patch.object(
-        ex_mod.auto_db, "get_automation", new=AsyncMock(return_value=fresh)
-    ), patch.object(
+    with db_says(_db_row(conversation_thread_id=_NEWER)), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
     ):
         thread_id = await ex._resolve_thread(snapshot, _place(), _WS)
 
-    assert thread_id == newer
+    assert thread_id == _NEWER
     assert created == []
     assert pruned == []
 
 
 @pytest.mark.asyncio
-async def test_reverse_probe_without_the_refresh_the_stale_snapshot_rotates(env):
-    """Reverse check: drop the refresh and the stale snapshot opens a thread.
+async def test_rotation_refresh_timeout_fails_closed(env):
+    """A timed-out re-read must fail the firing, not act on the stale pin.
 
-    Proves the two tests above depend on the re-read rather than passing for
-    some other reason.
+    Falling back to the snapshot here is what the re-read exists to prevent: a
+    snapshot without a thread would open a new thread, rebind the pin and prune
+    the conversation that is one turn old.
     """
     ex, created, pruned, pinned = env
-    snapshot = _rotating(4)  # no thread recorded, as a stale snapshot looks
+    snapshot = _rotating(4)  # stale: no thread recorded
+
+    with db_says(raises=TimeoutError("database read timed out")), patch.object(
+        ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
+    ):
+        with pytest.raises(RotationRefreshFailed):
+            await ex._resolve_thread(snapshot, _place(), _WS)
+
+    assert created == [], "no thread is created"
+    assert pinned == [], "the pin is not rebound"
+    assert pruned == [], "nothing is pruned"
+
+
+@pytest.mark.asyncio
+async def test_rotation_refresh_missing_row_fails_closed(env):
+    """A vanished automation row must also stop the firing."""
+    ex, created, pruned, pinned = env
+    snapshot = _rotating(4, conversation_thread_id=_OLD)
+
+    with db_says(None), patch.object(
+        ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
+    ):
+        with pytest.raises(RotationRefreshFailed):
+            await ex._resolve_thread(snapshot, _place(), _WS)
+
+    assert created == []
+    assert pinned == []
+    assert pruned == []
+
+
+@pytest.mark.asyncio
+async def test_reverse_probe_fallback_would_have_destroyed_the_thread(env):
+    """Reverse check: the old fallback really does create and prune.
+
+    Same failing read, but the refresh returns the snapshot instead of raising
+    — the pre-fix behaviour. This is what the fail-closed contract prevents, so
+    the assertions above are not vacuous.
+    """
+    ex, created, pruned, pinned = env
+    snapshot = _rotating(4)  # no thread in the snapshot
 
     with patch.object(
-        ex_mod.auto_db, "get_automation", new=AsyncMock(return_value=None)
+        ex, "_fresh_automation", new=AsyncMock(side_effect=lambda a: a)
     ), patch.object(
         ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
     ):
         thread_id = await ex._resolve_thread(snapshot, _place(), _WS)
 
-    assert thread_id != _OLD
-    assert created == [thread_id], "without the refresh it wrongly opens a thread"
-    assert pruned == [(_AID, thread_id)]
+    assert created == [thread_id], "the old fallback opens a thread"
+    assert pinned == [thread_id], "and rebinds the pin"
+    assert pruned == [(_AID, thread_id)], "and prunes the live conversation"
 
 
 @pytest.mark.asyncio
-async def test_refresh_failure_falls_back_to_the_snapshot(env):
-    """An unreadable row must not block the firing; the snapshot still works."""
-    ex, created, pruned, pinned = env
-    with patch.object(
-        ex_mod.auto_db, "get_automation", new=AsyncMock(side_effect=RuntimeError("db down"))
-    ), patch.object(
-        ex_mod.exec_db, "count_executions_on_thread", new=AsyncMock(return_value=1)
-    ):
-        thread_id = await ex._resolve_thread(
-            _rotating(4, conversation_thread_id=_OLD), _place(), _WS
-        )
-    assert thread_id == _OLD, "falls back to the snapshot's thread"
-
-
-@pytest.mark.asyncio
-async def test_non_pruning_automation_does_not_pay_for_the_refresh(env):
-    """Only pruning automations re-read; everything else keeps one query fewer."""
+async def test_non_rotating_automation_does_not_pay_for_the_refresh(env):
+    """Only rotating automations re-read; everything else keeps its query count."""
     ex, created, pruned, pinned = env
     automation = _automation(thread_strategy="continue", conversation_thread_id=_OLD)
-    with patch.object(
-        ex_mod.auto_db, "get_automation", new=AsyncMock(return_value=_fresh_row())
-    ) as getter:
+    with db_says(_db_row()) as getter:
         await ex._resolve_thread(
             automation, _Place({"workspace_id": _WS}, _OLD), _WS
         )
     getter.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pruning_without_rotation_does_not_pay_for_the_refresh(env):
+    """A 'new' automation that prunes but does not rotate needs no re-read."""
+    ex, created, pruned, pinned = env
+    automation = _automation(metadata={"prune_previous_threads": True})
+    with db_says(_db_row()) as getter:
+        thread_id = await ex._resolve_thread(automation, _place(), _WS)
+    getter.assert_not_called()
+    assert created == [thread_id], "it still opens a thread every firing"

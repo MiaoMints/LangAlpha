@@ -674,6 +674,17 @@ async def _delete_pruned_thread(
     )
 
 
+class RotationRefreshFailed(RuntimeError):
+    """The rotation decision could not read the automation it must act on.
+
+    Raised instead of continuing from the scheduler's snapshot: a stale
+    snapshot can show "no thread recorded" for a conversation that is one turn
+    old, and acting on it would open a new thread, rebind
+    ``conversation_thread_id`` and prune the thread still in use. Failing the
+    firing is recoverable; deleting the live conversation is not.
+    """
+
+
 class AutomationExecutor:
     """Singleton that executes automation runs."""
 
@@ -793,8 +804,8 @@ class AutomationExecutor:
 
     async def _fresh_automation(
         self, automation: Dict[str, Any]
-    ) -> Optional[Dict[str, Any]]:
-        """The automation row as it now stands, or None when it cannot be read.
+    ) -> Dict[str, Any]:
+        """The automation row as it now stands, or raise.
 
         A firing starts from the snapshot the scheduler built, which is already
         stale once admission has waited out an earlier turn. The rotation
@@ -802,22 +813,36 @@ class AutomationExecutor:
         snapshot taken before the previous firing pinned its thread looks like
         "no thread recorded" — and the call would open a new thread and prune
         the one still in use. Re-reading the row first keeps the decision on
-        the persisted pin. Any failure falls back to the snapshot rather than
-        blocking the firing.
+        the persisted pin.
+
+        Deliberately fail-closed: an unreadable or missing row raises instead
+        of falling back to the snapshot, because falling back is precisely how
+        the stale pin reaches the decision. The firing fails; no thread is
+        created, rebound or pruned.
         """
+        automation_id = str(automation["automation_id"])
         try:
             row = await auto_db.get_automation(
-                str(automation["automation_id"]), str(automation["user_id"])
+                automation_id, str(automation["user_id"])
             )
-        except Exception as error:  # noqa: BLE001 - a stale snapshot beats a failed firing
-            logger.warning(
-                f"[AUTOMATION_EXEC] Could not refresh the automation before "
-                f"resolving its thread, using the snapshot: "
-                f"automation_id={automation.get('automation_id')} error={error}"
+        except Exception as error:  # noqa: BLE001 - re-raised as our own failure
+            logger.error(
+                f"[AUTOMATION_EXEC] Cannot read the automation for a rotation "
+                f"decision, failing this firing instead of acting on a stale "
+                f"snapshot: automation_id={automation_id} error={error}"
             )
-            return None
+            raise RotationRefreshFailed(
+                "could not re-read the automation for the rotation decision"
+            ) from error
         if not row:
-            return None
+            logger.error(
+                f"[AUTOMATION_EXEC] The automation disappeared before its "
+                f"rotation decision, failing this firing: "
+                f"automation_id={automation_id}"
+            )
+            raise RotationRefreshFailed(
+                "the automation is no longer readable for the rotation decision"
+            )
         return dict(row)
 
     async def _reusable_rotation_thread(
@@ -901,13 +926,14 @@ class AutomationExecutor:
         if place.thread_id is not None:
             return place.thread_id
         # The snapshot can predate the previous firing's pin (see
-        # ``_fresh_automation``), and only a pruning 'new' automation makes a
-        # thread-reuse decision, so only those pay for the re-read.
-        if _should_prune_previous_threads(automation):
-            fresh = await self._fresh_automation(automation)
-            if fresh is not None:
-                automation = fresh
+        # ``_fresh_automation``). Only an automation that actually rotates makes
+        # a thread-reuse decision, so only those pay for the re-read — and for
+        # them the read is required: it raises rather than deciding on a stale
+        # pin, so nothing is created, rebound or pruned when it cannot be read.
         rotate_limit = _rotate_after_turns(automation)
+        if rotate_limit is not None:
+            automation = await self._fresh_automation(automation)
+            rotate_limit = _rotate_after_turns(automation)
         if rotate_limit is not None:
             reusable = await self._reusable_rotation_thread(
                 automation, workspace_id, rotate_limit
