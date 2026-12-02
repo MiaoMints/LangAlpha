@@ -791,6 +791,35 @@ class AutomationExecutor:
             )
         return deleted
 
+    async def _fresh_automation(
+        self, automation: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """The automation row as it now stands, or None when it cannot be read.
+
+        A firing starts from the snapshot the scheduler built, which is already
+        stale once admission has waited out an earlier turn. The rotation
+        decision reads ``conversation_thread_id`` from that snapshot, so a
+        snapshot taken before the previous firing pinned its thread looks like
+        "no thread recorded" — and the call would open a new thread and prune
+        the one still in use. Re-reading the row first keeps the decision on
+        the persisted pin. Any failure falls back to the snapshot rather than
+        blocking the firing.
+        """
+        try:
+            row = await auto_db.get_automation(
+                str(automation["automation_id"]), str(automation["user_id"])
+            )
+        except Exception as error:  # noqa: BLE001 - a stale snapshot beats a failed firing
+            logger.warning(
+                f"[AUTOMATION_EXEC] Could not refresh the automation before "
+                f"resolving its thread, using the snapshot: "
+                f"automation_id={automation.get('automation_id')} error={error}"
+            )
+            return None
+        if not row:
+            return None
+        return dict(row)
+
     async def _reusable_rotation_thread(
         self, automation: Dict[str, Any], workspace_id: str, limit: int
     ) -> Optional[str]:
@@ -871,6 +900,13 @@ class AutomationExecutor:
         """
         if place.thread_id is not None:
             return place.thread_id
+        # The snapshot can predate the previous firing's pin (see
+        # ``_fresh_automation``), and only a pruning 'new' automation makes a
+        # thread-reuse decision, so only those pay for the re-read.
+        if _should_prune_previous_threads(automation):
+            fresh = await self._fresh_automation(automation)
+            if fresh is not None:
+                automation = fresh
         rotate_limit = _rotate_after_turns(automation)
         if rotate_limit is not None:
             reusable = await self._reusable_rotation_thread(
