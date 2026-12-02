@@ -237,12 +237,15 @@ async def test_after_settling_prunes_superseded_threads():
         patch.object(ex_mod, "prune_superseded_threads", new=prune_mock),
         patch.object(settlement_mod, "safe_add", new=MagicMock()),
     ):
+        # A firing that resolved its thread is what prunes; one that never
+        # did has no business deciding which thread is "newest" (see
+        # ``test_after_settling_skips_the_prune_without_a_thread``).
         await settlement_mod._after_settling(
             settlement_mod.Outcome.SKIPPED,
             _automation(),
             "me",
             row,
-            None,
+            _THREAD,
             None,
             None,
             None,
@@ -251,6 +254,31 @@ async def test_after_settling_prunes_superseded_threads():
             False,
         )
     prune_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_after_settling_skips_the_prune_without_a_thread():
+    """No resolved thread, no prune: the newest thread may be the live one."""
+    prune_mock = AsyncMock()
+    row = {"settled_from": "running"}
+    with (
+        patch.object(ex_mod, "prune_superseded_threads", new=prune_mock),
+        patch.object(settlement_mod, "safe_add", new=MagicMock()),
+    ):
+        await settlement_mod._after_settling(
+            settlement_mod.Outcome.FAILED,
+            _automation(),
+            "me",
+            row,
+            None,
+            None,
+            None,
+            "boom",
+            None,
+            None,
+            False,
+        )
+    prune_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -270,7 +298,7 @@ async def test_after_settling_survives_prune_failure():
             _automation(),
             "me",
             row,
-            None,
+            _THREAD,
             None,
             None,
             None,

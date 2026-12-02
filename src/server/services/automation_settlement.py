@@ -317,15 +317,21 @@ async def _after_settling(
     )
     # A settled firing may leave an older thread of the same automation
     # behind; keep only the newest. Best-effort, after every delivery.
-    try:
-        from src.server.services.automation_executor import prune_superseded_threads
+    # Only a firing that resolved a thread may prune: the prune keeps "the
+    # newest thread this automation owns", and a firing that failed before
+    # resolving one has no claim on that thread. With a thread reused across
+    # turns, the newest one is the live conversation the next firing
+    # continues, so pruning from here would delete it.
+    if thread_id:
+        try:
+            from src.server.services.automation_executor import prune_superseded_threads
 
-        await prune_superseded_threads(automation)
-    except Exception as e:
-        logger.warning(
-            f"[AUTOMATION_SETTLE] Superseded-thread prune failed: "
-            f"execution_id={execution_id} error={e}"
-        )
+            await prune_superseded_threads(automation)
+        except Exception as e:
+            logger.warning(
+                f"[AUTOMATION_SETTLE] Superseded-thread prune failed: "
+                f"execution_id={execution_id} error={e}"
+            )
 
 
 async def _record_delivery(execution_id: str, delivery_result: list) -> None:

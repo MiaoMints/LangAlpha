@@ -7,8 +7,10 @@ default behaviour for every value that does not opt in, and the fail-closed
 contract on the re-read that guards against a stale scheduler snapshot.
 """
 
-from contextlib import contextmanager
-from unittest.mock import AsyncMock, patch
+import asyncio
+from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -436,3 +438,195 @@ async def test_pruning_without_rotation_does_not_pay_for_the_refresh(env):
         thread_id = await ex._resolve_thread(automation, _place(), _WS)
     getter.assert_not_called()
     assert created == [thread_id], "it still opens a thread every firing"
+
+# ---------------------------------------------------------------------------
+# The settlement tail: a firing that resolved no thread must not prune
+# ---------------------------------------------------------------------------
+def _settled_row(**overrides):
+    """What ``settle_execution`` answers for the firing this test fails."""
+    return {
+        "conversation_thread_id": None,
+        "conversation_response_id": None,
+        "settled_from": "running",
+        "delivery": None,
+        **overrides,
+    }
+
+
+def _route():
+    """A bound turn route: the workspace the turn would have run in."""
+    route = MagicMock()
+    route.workspace_id = _WS
+    route.role = "default"
+    route.bind = AsyncMock(return_value=route)
+    return route
+
+
+@contextmanager
+def _firing_that_cannot_read_its_automation():
+    """Patch everything ``execute()`` touches before the rotation re-read.
+
+    The re-read raises a read timeout, so the firing fails before it resolves
+    a thread. Everything after that point is patched to record rather than
+    act, so the only thing under test is what the settlement tail does.
+
+    ``ExitStack`` rather than one long ``with``: Python caps statically nested
+    blocks at 20, which the stacked form exceeded.
+    """
+    standing = MagicMock()
+    standing.refuse_if_suspended = MagicMock()
+    route = _route()
+
+    async def _heartbeat_that_never_wakes(*_args, **_kwargs):
+        # ``execute()`` wraps this in ``asyncio.create_task`` and cancels it in
+        # ``finally``; it must be a coroutine function, not a ready Task.
+        await asyncio.sleep(3600)
+
+    spies = SimpleNamespace(
+        pruner=AsyncMock(return_value=[]),
+        finisher=AsyncMock(return_value=0),
+        deleter=AsyncMock(),
+        creator=AsyncMock(return_value=True),
+        rebinder=AsyncMock(),
+    )
+
+    def patch_(*args, **kwargs):
+        return stack.enter_context(patch(*args, **kwargs))
+
+    with ExitStack() as stack:
+        patch_("src.server.services.account.read_standing",
+               AsyncMock(return_value=standing))
+        patch_("src.server.services.automation_settlement.WebhookClient",
+               MagicMock(return_value=MagicMock(
+                   fire_event=AsyncMock(return_value=None))))
+        stack.enter_context(patch.object(
+            ex_mod.exec_db, "try_admit_prune_execution",
+            AsyncMock(return_value="admitted")))
+        stack.enter_context(patch.object(
+            ex_mod.exec_db, "transition_execution",
+            AsyncMock(return_value={"conversation_thread_id": None,
+                                    "checked_computer_id": None})))
+        stack.enter_context(patch.object(
+            ex_mod.exec_db, "settle_execution",
+            AsyncMock(return_value=_settled_row())))
+        stack.enter_context(patch.object(ex_mod, "late_note", AsyncMock(return_value=None)))
+        stack.enter_context(patch.object(
+            ex_mod, "_keep_alive", _heartbeat_that_never_wakes))
+        stack.enter_context(patch.object(
+            ex_mod, "_active_prune_busy", AsyncMock(return_value=None)))
+        stack.enter_context(patch.object(
+            ex_mod, "_turn_place",
+            AsyncMock(return_value=_Place({"workspace_id": _WS}, None))))
+        stack.enter_context(patch.object(ex_mod, "turn_route", MagicMock(return_value=route)))
+        stack.enter_context(patch.object(
+            ex_mod, "park_for_computer", AsyncMock(return_value=False)))
+        stack.enter_context(patch.object(
+            ex_mod, "_credentials", AsyncMock(return_value=(False, True))))
+        stack.enter_context(patch.object(ex_mod, "enforce_credit_limit", AsyncMock()))
+        stack.enter_context(patch.object(
+            AutomationExecutor, "_left_to_run", AsyncMock(return_value=False)))
+        stack.enter_context(patch.object(AutomationExecutor, "_start_delivery_unstarted", AsyncMock()))
+        stack.enter_context(patch.object(
+            ex_mod.auto_db, "get_automation",
+            AsyncMock(side_effect=TimeoutError("database read timed out"))))
+        stack.enter_context(patch.object(
+            ex_mod, "prune_superseded_threads", spies.pruner))
+        stack.enter_context(patch.object(
+            AutomationExecutor, "_prune_finished_threads", spies.finisher))
+        stack.enter_context(patch.object(
+            ex_mod, "_delete_pruned_thread", spies.deleter))
+        stack.enter_context(patch.object(
+            AutomationExecutor, "_precreate_titled_thread", spies.creator))
+        stack.enter_context(patch.object(
+            ex_mod.auto_db, "update_automation", spies.rebinder))
+        yield spies
+
+
+@pytest.mark.asyncio
+async def test_execute_that_cannot_read_its_automation_settles_without_pruning():
+    """A rotation re-read that times out must not delete the live thread.
+
+    The firing fails at ``_fresh_automation``, so it never resolves a thread
+    and never records one. Its settlement then must not ask for a prune: the
+    prune keeps "the newest thread this automation owns", which with rotation
+    is the conversation the next firing continues.
+    """
+    automation = _rotating(4, name="自主开单（8 品种）", trigger_type="cron")
+    executor = AutomationExecutor()
+
+    with _firing_that_cannot_read_its_automation() as spies:
+        # Returns normally: the failure is settled, not raised to the caller.
+        assert await executor.execute(automation, "exec-1") is None
+
+    assert spies.pruner.await_count == 0, "prune must not even be asked"
+    assert spies.finisher.await_count == 0, "_prune_finished_threads"
+    assert spies.deleter.await_count == 0, "no thread deleted"
+    assert spies.creator.await_count == 0, "no new thread created"
+    assert spies.rebinder.await_count == 0, "conversation_thread_id not rebound"
+
+
+@pytest.mark.asyncio
+async def test_reverse_probe_the_same_firing_prunes_once_it_resolves_a_thread():
+    """The guard is the thread: with one resolved, the same firing does prune.
+
+    Proves the assertions above are load-bearing rather than an artefact of a
+    harness that never reaches the tail.
+    """
+    automation = _rotating(4, name="自主开单（8 品种）", trigger_type="cron")
+    executor = AutomationExecutor()
+
+    # The thread resolves, then the turn itself fails: same settlement tail,
+    # but now it has a thread and therefore a reason to prune.
+    with _firing_that_cannot_read_its_automation() as spies:
+        with patch.object(AutomationExecutor, "_resolve_thread",
+                          AsyncMock(return_value=_NEWER)), \
+             patch.object(AutomationExecutor, "_start_delivery", AsyncMock()), \
+             patch.object(AutomationExecutor, "_run_turn",
+                          AsyncMock(side_effect=RuntimeError("turn exploded"))):
+            await executor.execute(automation, "exec-1")
+
+    assert spies.pruner.await_count == 1, "a resolved thread does prune"
+    assert spies.creator.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_settlement_tail_skips_the_prune_without_a_thread():
+    """``_after_settling`` is where the gate lives; it keys off ``thread_id``."""
+    from src.server.services import automation_settlement as st_mod
+    from src.server.services.automation_outcomes import Outcome
+
+    automation = _rotating(4, name="自主开单（8 品种）", trigger_type="cron")
+    with patch.object(ex_mod, "prune_superseded_threads",
+                      AsyncMock(return_value=[])) as pruner, \
+         patch.object(st_mod, "WebhookClient",
+                      MagicMock(return_value=MagicMock(
+                          fire_event=AsyncMock(return_value=None)))):
+        await st_mod._after_settling(
+            Outcome.FAILED, automation, "exec-1", _settled_row(),
+            None, None, _WS, "boom", None, None, False,
+        )
+    pruner.assert_not_awaited()
+
+    with patch.object(ex_mod, "prune_superseded_threads",
+                      AsyncMock(return_value=[])) as pruner, \
+         patch.object(st_mod, "WebhookClient",
+                      MagicMock(return_value=MagicMock(
+                          fire_event=AsyncMock(return_value=None)))):
+        await st_mod._after_settling(
+            Outcome.FAILED, automation, "exec-1", _settled_row(),
+            _NEWER, None, _WS, "boom", None, None, False,
+        )
+    assert pruner.await_count == 1
+
+
+def test_a_rotation_read_failure_is_not_a_strike():
+    """A database read failure is ours, so it must not count toward auto-disable."""
+    from src.server.services.automation_outcomes import Outcome
+
+    assert ex_mod._our_failure(RotationRefreshFailed("no re-read"))
+    # The classification the executor walks to, without a strike of its own.
+    policy = ex_mod.OutcomePolicy if hasattr(ex_mod, "OutcomePolicy") else None
+    from src.server.services.automation_outcomes import POLICIES
+
+    assert POLICIES[Outcome.FAILED_OURS].strike is None
+    assert POLICIES[Outcome.FAILED].strike == "count"

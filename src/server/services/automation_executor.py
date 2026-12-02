@@ -348,6 +348,17 @@ def _computer_unreachable(e: BaseException) -> bool:
     return unreachable_code(e) is not None
 
 
+class RotationRefreshFailed(RuntimeError):
+    """The rotation decision could not read the automation it must act on.
+
+    Raised instead of continuing from the scheduler's snapshot: a stale
+    snapshot can show "no thread recorded" for a conversation that is one turn
+    old, and acting on it would open a new thread, rebind
+    ``conversation_thread_id`` and prune the thread still in use. Failing the
+    firing is recoverable; deleting the live conversation is not.
+    """
+
+
 def _our_failure(e: BaseException) -> bool:
     """An outage of ours rather than the automation's failure.
 
@@ -356,13 +367,18 @@ def _our_failure(e: BaseException) -> bool:
     unavailable writer guard is the checkpoint store, the tunnel gateway not
     answering is the service's own, and a workspace moving to another
     computer is its owner's doing, not the automation's. A usage limit is not
-    here either: it is ``_limit_message``'s, and never a strike.
+    here either: it is ``_limit_message``'s, and never a strike. A rotation
+    decision that could not re-read the automation is the database's, not the
+    automation's, and settles without a strike too.
     """
     from ptc_agent.core.sandbox.unreachable import unanswered_code
     from src.server.database.workspace import WorkspaceMovingError
     from src.server.services.writer_guard import WriterGuardUnavailable
 
-    if isinstance(e, (WriterGuardUnavailable, WorkspaceMovingError)):
+    if isinstance(
+        e,
+        (WriterGuardUnavailable, WorkspaceMovingError, RotationRefreshFailed),
+    ):
         return True
     if unanswered_code(e) == "gateway_unreachable":
         return True
@@ -672,17 +688,6 @@ async def _delete_pruned_thread(
         thread_id=thread_id,
         workspace_id=str(workspace_id) if workspace_id else None,
     )
-
-
-class RotationRefreshFailed(RuntimeError):
-    """The rotation decision could not read the automation it must act on.
-
-    Raised instead of continuing from the scheduler's snapshot: a stale
-    snapshot can show "no thread recorded" for a conversation that is one turn
-    old, and acting on it would open a new thread, rebind
-    ``conversation_thread_id`` and prune the thread still in use. Failing the
-    firing is recoverable; deleting the live conversation is not.
-    """
 
 
 class AutomationExecutor:
