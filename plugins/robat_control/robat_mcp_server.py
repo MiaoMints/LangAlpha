@@ -1001,5 +1001,29 @@ def notify_pushplus(
     return _envelope(_call("POST", "/notify/pushplus", body=body))
 
 
+_OUT_OPPORTUNITY = output_model("RobatOpportunitySignals", envelope_schema(OBJECT))
+
+
+@mcp.tool()
+def get_opportunity_signals() -> _OUT_OPPORTUNITY:
+    """What the one-minute opportunity sentinel last flagged, and how long ago.
+
+    A separate watcher scans the eight symbols every minute for free and wakes the
+    entry automation only when something new appears. This reads back the clues
+    behind its latest wake: which symbols moved, on what timeframe, and which
+    indicator fired. Call it early in an analysis round so the symbol that just
+    turned is examined with full detail instead of only re-reading old orders.
+
+    An empty answer is normal and means nothing has fired recently; it is not an
+    error, and it does not mean the sentinel is off.
+
+    Returns:
+        dict: {count, data, source}. data carries has_signal, triggered_at,
+        age_seconds, symbols and signals (each with symbol, tf, family, kind and
+        detail). On error: {error, detail}.
+    """
+    return _envelope(_call("GET", "/api/opportunity/latest"))
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")
