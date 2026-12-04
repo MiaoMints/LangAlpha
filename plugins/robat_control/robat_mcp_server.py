@@ -871,7 +871,9 @@ def submit_signal(
             leg on a pullback, and sizes risk off the leg nearest the stop. Use
             order_type="LIMIT" with a band. Pass either entry_price or
             entry_prices, never both.
-        tp: Single take-profit price, for an explicit plan.
+        tp: Single take-profit price. Giving tp or tp_levels makes the plan
+            explicit: these prices replace the bot's RR targets (it still keeps
+            a 20% runner). Omit both to let the bot place its RR plan.
         tp_levels: Explicit take-profit ladder, top to bottom.
         risk_budget_usdt: Risk budget in USDT; omit to let the bot decide.
         margin_usdt: Margin to commit; omit to let the bot decide.
@@ -927,6 +929,10 @@ def submit_signal(
         body["entry_prices"] = levels
     if order_type:
         body["order_type"] = order_type.strip().upper()
+    if tp is not None or tp_levels:
+        # Without this the bot reads the levels as hints and keeps its own RR plan.
+        body["tp_plan_mode"] = "explicit"
+        body["tp_mode"] = "explicit"
     return _envelope(_call("POST", "/webhook", body=body))
 
 
