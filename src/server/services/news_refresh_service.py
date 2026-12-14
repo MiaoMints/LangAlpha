@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from src.config.settings import get_news_poll_config
@@ -30,6 +31,16 @@ logger = logging.getLogger(__name__)
 _SERVICE_USER_ID = "langalpha-service"
 
 
+def _publication_time(article: dict[str, Any]) -> float:
+    try:
+        stamp = datetime.fromisoformat(article["published_at"])
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return float("-inf")
+
+
 def _merge_delta(
     existing: list[dict[str, Any]],
     fetched: list[dict[str, Any]],
@@ -38,7 +49,7 @@ def _merge_delta(
     """Merge the freshly fetched page into the existing rolling buffer.
 
     Dedupes by article id (the fetched copy wins so updated metadata sticks),
-    sorts newest-first by ``published_at`` (UTC ISO strings sort chronologically),
+    sorts newest-first across publication time zones,
     and trims to ``max_items``. Returns the merged buffer and the count of
     genuinely new articles (ids not previously in the buffer).
     """
@@ -50,11 +61,7 @@ def _merge_delta(
         if aid and aid not in combined:
             combined[aid] = article
 
-    merged = sorted(
-        combined.values(),
-        key=lambda a: a.get("published_at") or "",
-        reverse=True,
-    )[:max_items]
+    merged = sorted(combined.values(), key=_publication_time, reverse=True)[:max_items]
 
     new_count = len({a.get("id") for a in fetched if a.get("id")} - existing_ids)
     return merged, new_count
@@ -183,9 +190,7 @@ class NewsRefreshService:
         merged, new_count = _merge_delta(existing, fetched, self._max_items)
         # Named providers paginate by article id. The cursor stored for them is
         # the served-page boundary in this time-sorted buffer (the endpoint
-        # slices to `limit`). The default chain's cursor is the one cn-desk
-        # already computed for its interleaved stream; rewriting it to the
-        # time-sorted boundary would skip or repeat rows.
+        # slices to `limit`). The default chain owns its continuation cursor.
         if provider is None:
             next_cursor = data.get("next_cursor") if len(merged) >= limit else None
         else:

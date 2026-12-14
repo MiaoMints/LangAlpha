@@ -9,23 +9,30 @@ symbol-specific source.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
 
 import httpx
+
+from src.utils.cache.redis_cache import get_cache_client
 
 logger = logging.getLogger(__name__)
 
 # Jin10 only answers its own page, which passes a client id.
 _JIN10 = "https://flash-api.jin10.com/get_flash_list?channel=-8200&vip=1"
 _JIN10_HEADERS = {"x-app-id": "bVBF4FyRTn5NJF5n", "x-version": "1.0.0"}
-_WALLSTCN = "https://api-one.wallstcn.com/apiv1/content/lives?channel=global-channel&limit=30"
+_WALLSTCN = "https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=global-channel&limit=30"
 _THS = "https://news.10jqka.com.cn/tapp/news/push/stock/?page=1&tag=&track=website"
 _SINA = (
     "https://zhibo.sina.com.cn/api/zhibo/feed"
@@ -33,8 +40,11 @@ _SINA = (
 )
 _COINTELEGRAPH = "https://cointelegraph.com/rss"
 _COINDESK = "https://www.coindesk.com/arc/outboundfeeds/rss/"
+_COINDESK_NEWS = (
+    "https://news.google.com/rss/search?q=site%3Acoindesk.com&hl=en-US&gl=US&ceid=US%3Aen"
+)
 _ODAILY = "https://api.odaily.news/api/v1/newsflash"
-_WUBLOCK = "https://wublock123.com/rss"
+_WUBLOCK = "https://wublock.substack.com/feed"
 # Cailianpress signs every call: md5 of the sha1 of its sorted query string.
 _CLS = "https://www.cls.cn/v1/roll/get_roll_list"
 _CLS_QUERY = {"app": "CailianpressWeb", "os": "web", "sv": "8.7.9"}
@@ -164,125 +174,150 @@ def _epoch(value: Any) -> str:
         return ""
     if number > 10_000_000_000:
         number /= 1000.0
-    return datetime.fromtimestamp(number, timezone.utc).isoformat()
+    try:
+        return datetime.fromtimestamp(number, timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return ""
 
 
 def _plain(text: str) -> str:
     return re.sub(r"<[^>]+>", "", text or "").strip()
 
 
-def _interleave(batches: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Draw one row from each batch in turn, dropping repeats by id."""
-    pooled: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    longest = max((len(batch) for batch in batches), default=0)
-    for index in range(longest):
-        for batch in batches:
-            if index < len(batch):
-                _absorb(pooled, seen, [batch[index]])
-    return pooled
+_Rows = list[dict[str, Any]]
+
+
+async def _snapshot(
+    name: str, fetch: Callable[..., Awaitable[_Rows]], *args: Any, interval: int = 45
+) -> _Rows:
+    """Share successful snapshots across pollers, tool calls and cursor reads.
+
+    The polling lease expires independently of the last good batch. A timeout
+    must never extend that batch's lifetime or change publication times.
+    """
+    cache = get_cache_client()
+    key = f"cndesk:{name}"
+    lease = key + ":poll"
+    if await cache.acquire_lock(lease, "1", interval * 1000) is False:
+        return await cache.get(key) or []
+    try:
+        rows = await fetch(*args)
+        rows = [row for row in rows if row.get("title") and _published_ts(row) > 0]
+        if not rows:
+            raise ValueError("empty feed")
+    except Exception as exc:  # noqa: BLE001 - isolate each external feed
+        reason = type(exc).__name__
+        delay = max(interval, 120)
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            reason = f"HTTP {status}"
+            if status in (401, 403, 429):
+                delay = max(delay, 900)
+            if "Retry-After" in exc.response.headers:
+                from src.data_client.fmp.fmp_client import _retry_after
+
+                retry = _retry_after(exc.response.headers.get("Retry-After"))
+                delay = max(delay, math.ceil(retry or 0))
+        await cache.set(lease, True, ttl=delay)
+        cached = await cache.get(key) or []
+        logger.warning(
+            "cn_desk.fetch_failed | source=%s reason=%s retry_s=%d cached=%d",
+            name, reason, delay, len(cached),
+        )
+        return cached
+    await cache.set(key, rows, ttl=900)
+    logger.info("cn_desk.collected | source=%s rows=%d", name, len(rows))
+    return rows
 
 
 async def _jin10(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(_JIN10, headers=_JIN10_HEADERS, timeout=8.0)
-        response.raise_for_status()
-        for item in (response.json() or {}).get("data") or []:
-            content = str((item.get("data") or {}).get("content") or "").strip()
-            if not content:
-                continue
-            first, _, rest = content.partition("\n")
-            title = re.sub(r"^【(.*?)】.*$", r"\1", first).strip() or first.strip()[:80]
-            rows.append(
-                _article(
-                    "cnd-j10-" + str(item.get("id") or title[:24]),
-                    title,
-                    rest.strip() or content,
-                    _stamp(str(item.get("time") or "")),
-                    "https://flash.jin10.com/detail/" + str(item.get("id") or ""),
-                    "\u91d1\u5341\u6570\u636e",
-                )
+    response = await client.get(_JIN10, headers=_JIN10_HEADERS, timeout=8.0)
+    response.raise_for_status()
+    for item in (response.json() or {}).get("data") or []:
+        content = str((item.get("data") or {}).get("content") or "").strip()
+        if not content:
+            continue
+        first, _, rest = content.partition("\n")
+        title = re.sub(r"^【(.*?)】.*$", r"\1", first).strip() or first.strip()[:80]
+        rows.append(
+            _article(
+                "cnd-j10-" + str(item.get("id") or title[:24]),
+                title,
+                rest.strip() or content,
+                _stamp(str(item.get("time") or "")),
+                "https://flash.jin10.com/detail/" + str(item.get("id") or ""),
+                "\u91d1\u5341\u6570\u636e",
             )
-    except Exception:
-        logger.warning("cn_desk.jin10_failed", exc_info=True)
+        )
     return rows
 
 
 async def _wallstcn(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(_WALLSTCN, timeout=8.0)
-        response.raise_for_status()
-        items = ((response.json() or {}).get("data") or {}).get("items") or []
-        for item in items:
-            text = _plain(str(item.get("content_text") or item.get("content") or ""))
-            title = str(item.get("title") or "").strip() or text[:80]
-            if not title:
-                continue
-            rows.append(
-                _article(
-                    "cnd-wscn-" + str(item.get("id") or title[:24]),
-                    title,
-                    text,
-                    _epoch(item.get("display_time")),
-                    str(item.get("uri") or ""),
-                    "\u534e\u5c14\u8857\u89c1\u95fb",
-                )
+    response = await client.get(_WALLSTCN, timeout=8.0)
+    response.raise_for_status()
+    items = ((response.json() or {}).get("data") or {}).get("items") or []
+    for item in items:
+        text = _plain(str(item.get("content_text") or item.get("content") or ""))
+        title = str(item.get("title") or "").strip() or text[:80]
+        if not title:
+            continue
+        rows.append(
+            _article(
+                "cnd-wscn-" + str(item.get("id") or title[:24]),
+                title,
+                text,
+                _epoch(item.get("display_time")),
+                str(item.get("uri") or ""),
+                "\u534e\u5c14\u8857\u89c1\u95fb",
             )
-    except Exception:
-        logger.warning("cn_desk.wallstcn_failed", exc_info=True)
+        )
     return rows
 
 
 async def _ths(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(_THS, timeout=8.0)
-        response.raise_for_status()
-        items = ((response.json() or {}).get("data") or {}).get("list") or []
-        for item in items:
-            title = str(item.get("title") or "").strip()
-            if not title:
-                continue
-            rows.append(
-                _article(
-                    "cnd-ths-" + str(item.get("id") or title[:24]),
-                    title,
-                    str(item.get("digest") or ""),
-                    _epoch(item.get("rtime") or item.get("ctime")),
-                    str(item.get("url") or ""),
-                    "\u540c\u82b1\u987a",
-                )
+    response = await client.get(_THS, timeout=8.0)
+    response.raise_for_status()
+    items = ((response.json() or {}).get("data") or {}).get("list") or []
+    for item in items:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        rows.append(
+            _article(
+                "cnd-ths-" + str(item.get("id") or title[:24]),
+                title,
+                str(item.get("digest") or ""),
+                _epoch(item.get("rtime") or item.get("ctime")),
+                str(item.get("url") or ""),
+                "\u540c\u82b1\u987a",
             )
-    except Exception:
-        logger.warning("cn_desk.ths_failed", exc_info=True)
+        )
     return rows
 
 
 async def _sina(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(_SINA, timeout=8.0)
-        response.raise_for_status()
-        payload = response.json() or {}
-        feed = (((payload.get("result") or {}).get("data") or {}).get("feed") or {})
-        for item in feed.get("list") or []:
-            text = _plain(str(item.get("rich_text") or ""))
-            if not text:
-                continue
-            rows.append(
-                _article(
-                    "cnd-sina-" + str(item.get("id") or text[:24]),
-                    text[:80],
-                    text if len(text) > 80 else "",
-                    _stamp(str(item.get("create_time") or "")),
-                    str(item.get("docurl") or ""),
-                    "\u65b0\u6d6a\u8d22\u7ecf",
-                )
+    response = await client.get(_SINA, timeout=8.0)
+    response.raise_for_status()
+    payload = response.json() or {}
+    feed = (((payload.get("result") or {}).get("data") or {}).get("feed") or {})
+    for item in feed.get("list") or []:
+        text = _plain(str(item.get("rich_text") or ""))
+        if not text:
+            continue
+        rows.append(
+            _article(
+                "cnd-sina-" + str(item.get("id") or text[:24]),
+                text[:80],
+                text if len(text) > 80 else "",
+                _stamp(str(item.get("create_time") or "")),
+                str(item.get("docurl") or ""),
+                "\u65b0\u6d6a\u8d22\u7ecf",
             )
-    except Exception:
-        logger.warning("cn_desk.sina_failed", exc_info=True)
+        )
     return rows
 
 
@@ -296,157 +331,155 @@ def _cls_sign(query: dict[str, str]) -> dict[str, str]:
 async def _cls(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """Cailianpress telegraph. The list row already carries the paragraph."""
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(
-            _CLS, params=_cls_sign({**_CLS_QUERY, "rn": "30"}), timeout=10.0
-        )
-        response.raise_for_status()
-        payload = (response.json() or {}).get("data") or {}
-        for item in payload.get("roll_data") or []:
-            title = str(item.get("title") or "").strip()
-            brief = str(item.get("brief") or "").strip()
-            content = _plain(str(item.get("content") or ""))
-            if not title and not brief:
-                continue
-            rows.append(
-                _article(
-                    "cnd-cls-" + str(item.get("id") or title[:24]),
-                    title or brief[:80],
-                    content if len(content) > len(brief) else brief,
-                    _epoch(item.get("ctime")),
-                    "https://www.cls.cn/detail/" + str(item.get("id") or ""),
-                    "\u8d22\u8054\u793e",
-                )
+    response = await client.get(
+        _CLS, params=_cls_sign({**_CLS_QUERY, "rn": "30"}), timeout=10.0
+    )
+    response.raise_for_status()
+    payload = (response.json() or {}).get("data") or {}
+    for item in payload.get("roll_data") or []:
+        title = str(item.get("title") or "").strip()
+        brief = str(item.get("brief") or "").strip()
+        content = _plain(str(item.get("content") or ""))
+        if not title and not brief:
+            continue
+        rows.append(
+            _article(
+                "cnd-cls-" + str(item.get("id") or title[:24]),
+                title or brief[:80],
+                content if len(content) > len(brief) else brief,
+                _epoch(item.get("ctime")),
+                "https://www.cls.cn/detail/" + str(item.get("id") or ""),
+                "\u8d22\u8054\u793e",
             )
-    except Exception:
-        logger.warning("cn_desk.cls_failed", exc_info=True)
+        )
     return rows
 
 
 async def _chaincatcher(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """ChainCatcher flashes. A plain JSON POST; no signing needed."""
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.post(
-            _CHAINCATCHER,
-            headers=_CHAINCATCHER_HEADERS,
-            json={
-                "type": 2,
-                "newsFlashTypes": [1, 2],
-                "pageNumber": 1,
-                "pageSize": 30,
-            },
-            timeout=10.0,
-        )
-        response.raise_for_status()
-        payload = (response.json() or {}).get("data") or {}
-        for item in payload.get("items") or []:
-            title = str(item.get("title") or "").strip()
-            if not title:
-                continue
-            rows.append(
-                _article(
-                    "cnd-cc-" + str(item.get("id") or title[:24]),
-                    title,
-                    str(item.get("description") or ""),
-                    _stamp(
-                        str(item.get("createTime") or item.get("releaseTime") or "")
-                    ),
-                    "https://www.chaincatcher.com/article/"
-                    + str(item.get("id") or ""),
-                    "ChainCatcher",
-                )
+    response = await client.post(
+        _CHAINCATCHER,
+        headers=_CHAINCATCHER_HEADERS,
+        json={
+            "type": 2,
+            "newsFlashTypes": [1, 2],
+            "pageNumber": 1,
+            "pageSize": 30,
+        },
+        timeout=10.0,
+    )
+    response.raise_for_status()
+    payload = (response.json() or {}).get("data") or {}
+    for item in payload.get("items") or []:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        rows.append(
+            _article(
+                "cnd-cc-" + str(item.get("id") or title[:24]),
+                title,
+                str(item.get("description") or ""),
+                _stamp(
+                    str(item.get("createTime") or item.get("releaseTime") or "")
+                ),
+                "https://www.chaincatcher.com/article/"
+                + str(item.get("id") or ""),
+                "ChainCatcher",
             )
-    except Exception:
-        logger.warning("cn_desk.chaincatcher_failed", exc_info=True)
+        )
     return rows
 
 
 async def _jinse(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """Jinse flashes. The public list carries the headline only."""
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(
-            _JINSE,
-            params={"limit": "20", "flag": "down", "category": "0"},
-            headers=_JINSE_HEADERS,
-            timeout=10.0,
-        )
-        response.raise_for_status()
-        payload = (response.json() or {}).get("data") or {}
-        for item in payload.get("list") or []:
-            title = str(item.get("title") or "").strip()
-            if not title:
-                continue
-            rows.append(
-                _article(
-                    "cnd-jinse-" + str(item.get("id") or title[:24]),
-                    title,
-                    "",
-                    _epoch(item.get("published_at")),
-                    str(item.get("jump_url") or ""),
-                    "\u91d1\u8272\u8d22\u7ecf",
-                )
+    response = await client.get(
+        _JINSE,
+        params={"limit": "20", "flag": "down", "category": "0"},
+        headers=_JINSE_HEADERS,
+        timeout=10.0,
+    )
+    response.raise_for_status()
+    payload = (response.json() or {}).get("data") or {}
+    for item in payload.get("list") or []:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        rows.append(
+            _article(
+                "cnd-jinse-" + str(item.get("id") or title[:24]),
+                title,
+                "",
+                _epoch(item.get("published_at")),
+                str(item.get("jump_url") or ""),
+                "\u91d1\u8272\u8d22\u7ecf",
             )
-    except Exception:
-        logger.warning("cn_desk.jinse_failed", exc_info=True)
+        )
     return rows
 
 
 async def _odaily(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """Odaily newsflash. The list payload already carries the paragraph text."""
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(
-            _ODAILY, params={"page": "1", "size": "30"}, timeout=10.0
-        )
-        response.raise_for_status()
-        payload = (response.json() or {}).get("data") or {}
-        for item in payload.get("list") or []:
-            title = str(item.get("title") or "").strip()
-            link = str(item.get("link") or "").strip()
-            if not title or not link:
-                continue
-            rows.append(
-                _article(
-                    "cnd-od-" + str(item.get("id") or link[-24:]),
-                    title,
-                    _plain(str(item.get("content") or "")),
-                    _epoch(item.get("publishTimestamp")),
-                    link,
-                    "Odaily\u661f\u7403\u65e5\u62a5",
-                )
+    response = await client.get(
+        _ODAILY, params={"page": "1", "size": "30"}, timeout=10.0
+    )
+    response.raise_for_status()
+    payload = (response.json() or {}).get("data") or {}
+    for item in payload.get("list") or []:
+        title = str(item.get("title") or "").strip()
+        link = str(item.get("link") or "").strip()
+        if not title or not link:
+            continue
+        rows.append(
+            _article(
+                "cnd-od-" + str(item.get("id") or link[-24:]),
+                title,
+                _plain(str(item.get("content") or "")),
+                _epoch(item.get("publishTimestamp")),
+                link,
+                "Odaily\u661f\u7403\u65e5\u62a5",
             )
-    except Exception:
-        logger.warning("cn_desk.odaily_failed", exc_info=True)
+        )
     return rows
 
 
 async def _rss(
     client: httpx.AsyncClient, url: str, publisher: str, prefix: str
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(url, timeout=10.0)
-        response.raise_for_status()
-        for item in re.findall(r"<item>(.*?)</item>", response.text, re.S):
-            title = _tag(item, "title")
-            link = _tag(item, "link")
-            if not title or not link:
+) -> _Rows:
+    response = await client.get(url, timeout=10.0)
+    response.raise_for_status()
+    rows: _Rows = []
+    for item in ElementTree.fromstring(response.content).iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        if not title or not link:
+            continue
+        description = item.findtext("description") or ""
+        if url == _COINDESK_NEWS:
+            source = item.find("source")
+            if source is None or urlsplit(source.get("url", "")).hostname not in {
+                "coindesk.com", "www.coindesk.com"
+            }:
                 continue
-            rows.append(
-                _article(
-                    prefix + ((_tag(item, "guid") or link)[-64:]),
-                    title,
-                    _tag(item, "description"),
-                    _stamp(_tag(item, "pubDate")),
-                    link,
-                    publisher,
-                )
-            )
-    except Exception:
-        logger.warning("cn_desk.rss_failed | %s", url, exc_info=True)
+            title = title.removesuffix(" - CoinDesk")
+            description = ""
+        guid = (item.findtext("guid") or link).strip()
+        rows.append(_article(
+            prefix + guid[-64:], title, _plain(description),
+            _stamp(item.findtext("pubDate")), link, publisher,
+        ))
     return rows
+
+
+async def _coindesk(client: httpx.AsyncClient) -> _Rows:
+    rows = await _snapshot("coindesk", _rss, client, _COINDESK, "CoinDesk", "cnd-cd-", interval=600)
+    if rows:
+        return rows
+    return await _snapshot(
+        "coindesk-news", _rss, client, _COINDESK_NEWS, "CoinDesk", "cnd-cd-gn-", interval=300
+    )
 
 
 def _stamp(value: str | None) -> str:
@@ -504,7 +537,10 @@ def _published_ts(row: dict[str, Any]) -> float:
         return 0.0
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-    return parsed.timestamp()
+    try:
+        return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
 
 
 def _newest_first(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -545,104 +581,68 @@ def _slice_page(
 async def _load(
     limit: int, cursor: str | None = None
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Interleave the desks and walk that stream until ``limit`` is filled.
-
-    Eastmoney kuaixun is paged (50 per page). PANews and the exchange
-    announcements are one snapshot. Rows are appended in the same interleave
-    the first page has always used, so a cursor from that page reads the next
-    older rows instead of reshuffling the two desks.
-    """
+    """Only publish a page once all sources have covered its time range."""
     limit = max(int(limit or 1), 1)
-    timeout = httpx.Timeout(12.0)
     async with httpx.AsyncClient(
-        timeout=timeout, headers=_HEADERS, follow_redirects=True
+        timeout=httpx.Timeout(12.0), headers=_HEADERS, follow_redirects=True,
+        limits=httpx.Limits(max_connections=10),
     ) as client:
-        crypto = _interleave(
-            [
-                await _panews(client),
-                await _exchange_announcements(client),
-                await _rss(client, _COINTELEGRAPH, "Cointelegraph", "cnd-ct-"),
-                await _rss(client, _COINDESK, "CoinDesk", "cnd-cd-"),
-                await _odaily(client),
-                await _chaincatcher(client),
-                await _jinse(client),
-                await _blockbeats(),
-                await _rss(
-                    client,
-                    _WUBLOCK,
-                    "\u5434\u8bf4\u533a\u5757\u94fe",
-                    "cnd-wu-",
-                ),
-            ]
+        east, *batches = await asyncio.gather(
+            _eastmoney(client, 1),
+            _snapshot("panews", _panews, client),
+            _exchange_announcements(client),
+            _snapshot("cointelegraph", _rss, client, _COINTELEGRAPH, "Cointelegraph", "cnd-ct-"),
+            _coindesk(client),
+            _snapshot("odaily", _odaily, client),
+            _snapshot("chaincatcher", _chaincatcher, client),
+            _snapshot("jinse", _jinse, client),
+            _blockbeats(),
+            _snapshot("wublock", _rss, client, _WUBLOCK, "\u5434\u8bf4\u533a\u5757\u94fe", "cnd-wu-"),
+            _snapshot("jin10", _jin10, client),
+            _snapshot("wallstcn", _wallstcn, client),
+            _snapshot("ths", _ths, client),
+            _snapshot("sina", _sina, client),
+            _snapshot("cls", _cls, client),
         )
-
-        zh = _interleave(
-            [
-                await _jin10(client),
-                await _wallstcn(client),
-                await _ths(client),
-                await _sina(client),
-                await _cls(client),
-            ]
-        )
-
-        east: list[dict[str, Any]] = []
-        east_seen: set[str] = set()
-        east_page = 0
-        east_more = True
-
-        async def ensure_east(index: int) -> None:
-            nonlocal east_page, east_more
-            while east_more and len(east) <= index:
-                east_page += 1
-                if east_page > _MAX_EAST_PAGES:
-                    east_more = False
-                    return
-                batch = await _eastmoney(client, east_page)
-                before = len(east)
-                _absorb(east, east_seen, batch)
-                if (
-                    len(batch) < _EAST_PAGE_SIZE
-                    or len(east) == before
-                    or east_page >= _MAX_EAST_PAGES
-                ):
-                    east_more = False
-
-        stream: list[dict[str, Any]] = []
+        pending = [row for batch in batches for row in batch]
+        stream: _Rows = []
         seen: set[str] = set()
-        east_index = 0
-        # Eastmoney is the only paged feed; every other desk is already in
-        # memory. Both are pooled and then ordered by publication time, so the
-        # page boundary falls where the clock says it should.
-        snapshots = [crypto, zh]
-        positions = [0] * len(snapshots)
-        while True:
-            await ensure_east(east_index)
-            added = False
-            if east_index < len(east):
-                _absorb(stream, seen, [east[east_index]])
-                east_index += 1
-                added = True
-            for pool_index, pool in enumerate(snapshots):
-                position = positions[pool_index]
-                if position < len(pool):
-                    _absorb(stream, seen, [pool[position]])
-                    positions[pool_index] = position + 1
-                    added = True
+        signatures: list[tuple[float, frozenset[str]]] = []
+        cutoff = (datetime.now(timezone.utc) - _MAX_AGE).timestamp()
+        for page in range(1, _MAX_EAST_PAGES + 1):
+            if page > 1:
+                east = await _eastmoney(client, page)
+            oldest = min((_published_ts(row) for row in east), default=0)
             more = (
-                east_more
-                or east_index < len(east)
-                or any(positions[i] < len(pool) for i, pool in enumerate(snapshots))
+                len(east) >= _EAST_PAGE_SIZE and page < _MAX_EAST_PAGES
+                and oldest >= cutoff and any(row["id"] not in seen for row in east)
             )
-            # Desks publish on their own clocks, so the pool is ordered by
-            # when each row ran before a page is cut out of it. Slicing the
-            # round-robin transcript instead is what made page one look right
-            # and every later page arrive shuffled.
-            sliced = _slice_page(_newest_first(stream), limit, cursor, more)
+            # The next Eastmoney page can still outrank older snapshot rows.
+            # Hold those rows back until their position is final.
+            ordered = _newest_first(pending + east)
+            pending = []
+            for row in ordered:
+                stamp = _published_ts(row)
+                if stamp < cutoff or not row.get("title") or not row.get("id"):
+                    continue
+                if more and stamp < oldest:
+                    pending.append(row)
+                    continue
+                if row["id"] in seen:
+                    continue
+                seen.add(row["id"])
+                signature = _shingles(_norm_title(row["title"]))
+                if any(
+                    newer - stamp <= _DUP_WINDOW_SECONDS and _same_story(signature, other)
+                    for newer, other in signatures
+                ):
+                    continue
+                signatures.append((stamp, signature))
+                stream.append(row)
+            sliced = _slice_page(stream, limit, cursor, more)
             if sliced is not None:
                 return sliced
-            if not added:
-                return [], False
+        return [], False
 
 
 def _norm_title(text: str) -> str:
@@ -661,38 +661,12 @@ def _shingles(text: str) -> frozenset[str]:
     return frozenset(text[index : index + 2] for index in range(len(text) - 1))
 
 
-def _same_story(
-    row: dict[str, Any], other: dict[str, Any]
-) -> bool:
-    """True when two pooled rows report the same headline."""
-    left = _shingles(_norm_title(str(row.get("title") or "")))
-    right = _shingles(_norm_title(str(other.get("title") or "")))
+def _same_story(left: frozenset[str], right: frozenset[str]) -> bool:
     shorter = min(len(left), len(right))
     if shorter < _DUP_MIN_SHINGLES:
         return False
     shared = len(left & right)
     return shared / shorter >= _DUP_CONTAINMENT
-
-
-def _absorb(
-    pooled: list[dict[str, Any]], seen: set[str], batch: list[dict[str, Any]]
-) -> None:
-    cutoff = (datetime.now(timezone.utc) - _MAX_AGE).timestamp()
-    for row in batch:
-        article_id = row.get("id")
-        if not row.get("title") or not article_id or article_id in seen:
-            continue
-        stamp = _published_ts(row)
-        if stamp < cutoff:
-            continue
-        if any(
-            abs(stamp - _published_ts(kept)) <= _DUP_WINDOW_SECONDS
-            and _same_story(row, kept)
-            for kept in pooled
-        ):
-            continue
-        seen.add(article_id)
-        pooled.append(row)
 
 
 async def _eastmoney(client: httpx.AsyncClient, page: int) -> list[dict[str, Any]]:
@@ -746,25 +720,22 @@ async def _blockbeats() -> list[dict[str, Any]]:
 
 async def _panews(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    try:
-        response = await client.get(_PANEWS)
-        response.raise_for_status()
-        for item in re.findall(r"<item>(.*?)</item>", response.text, re.S):
-            title = _tag(item, "title")
-            if not title:
-                continue
-            rows.append(
-                _article(
-                    "cnd-pa-" + (_tag(item, "guid") or title[:24]),
-                    title,
-                    _tag(item, "description"),
-                    _stamp(_tag(item, "pubDate")),
-                    _tag(item, "link"),
-                    "PANews",
-                )
+    response = await client.get(_PANEWS)
+    response.raise_for_status()
+    for item in re.findall(r"<item>(.*?)</item>", response.text, re.S):
+        title = _tag(item, "title")
+        if not title:
+            continue
+        rows.append(
+            _article(
+                "cnd-pa-" + (_tag(item, "guid") or title[:24]),
+                title,
+                _tag(item, "description"),
+                _stamp(_tag(item, "pubDate")),
+                _tag(item, "link"),
+                "PANews",
             )
-    except Exception:
-        logger.warning("cn_desk.panews_failed", exc_info=True)
+        )
     return rows
 
 
