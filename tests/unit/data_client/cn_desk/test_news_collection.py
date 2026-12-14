@@ -4,8 +4,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from src.config.models import NewsPollFeedConfig
 from src.data_client.cn_desk import news_source as desk
-from src.server.services.news_refresh_service import _merge_delta
+from src.server.services.news_refresh_service import NewsRefreshService, _merge_delta
 
 
 def _row(key, age):
@@ -165,3 +166,23 @@ def test_refresh_merges_china_and_utc_by_instant():
     )
     assert [row["id"] for row in merged] == ["utc", "local"]
     assert count == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_full_page_in_sync_with_its_cursor(monkeypatch):
+    service = NewsRefreshService()
+    service._cache = AsyncMock()
+    service._cache.acquire_lock.return_value = True
+    service._cache.get.return_value = {
+        "results": [_row("a", 1), _row("stale", 2), _row("tail", 20)]
+    }
+    source = AsyncMock()
+    source.get_news.return_value = {
+        "results": [_row("a", 1), _row("b", 3), _row("c", 4)],
+        "next_cursor": "c",
+    }
+    monkeypatch.setattr(service, "_resolve_source", AsyncMock(return_value=source))
+    await service._refresh_feed(NewsPollFeedConfig(provider=None, limit=3))
+    data = service._cache.set.await_args.args[0]
+    assert [row["id"] for row in data["results"]] == ["a", "b", "c", "tail"]
+    assert data["next_cursor"] == data["results"][2]["id"]

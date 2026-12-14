@@ -45,6 +45,8 @@ def _merge_delta(
     existing: list[dict[str, Any]],
     fetched: list[dict[str, Any]],
     max_items: int,
+    *,
+    page_cursor: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Merge the freshly fetched page into the existing rolling buffer.
 
@@ -54,6 +56,13 @@ def _merge_delta(
     genuinely new articles (ids not previously in the buffer).
     """
     existing_ids = {a.get("id") for a in existing if a.get("id")}
+
+    # A full desk page defines the entire window down to its cursor. An old
+    # article that disappeared from that window (e.g. a duplicate headline)
+    # would push a fresh row past the visible page and skip it on continuation.
+    if page_cursor and fetched and fetched[-1].get("id") == page_cursor:
+        boundary = _publication_time(fetched[-1])
+        existing = [a for a in existing if _publication_time(a) < boundary]
 
     combined: dict[str, dict[str, Any]] = {}
     for article in (*fetched, *existing):  # fetched first → freshest copy wins
@@ -187,12 +196,16 @@ class NewsRefreshService:
         )
         existing = existing_wrap.get("results", []) if existing_wrap else []
 
-        merged, new_count = _merge_delta(existing, fetched, self._max_items)
+        source_cursor = data.get("next_cursor") if isinstance(data, dict) else None
+        merged, new_count = _merge_delta(
+            existing, fetched, self._max_items,
+            page_cursor=source_cursor if provider is None and len(fetched) == limit else None,
+        )
         # Named providers paginate by article id. The cursor stored for them is
         # the served-page boundary in this time-sorted buffer (the endpoint
         # slices to `limit`). The default chain owns its continuation cursor.
         if provider is None:
-            next_cursor = data.get("next_cursor") if len(merged) >= limit else None
+            next_cursor = source_cursor if len(merged) >= limit else None
         else:
             boundary = merged[limit - 1].get("id") if len(merged) >= limit else None
             next_cursor = boundary or None
