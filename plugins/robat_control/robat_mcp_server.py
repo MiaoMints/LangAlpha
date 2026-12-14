@@ -852,6 +852,7 @@ def submit_signal(
     account_key: str | None = None,
     source_text: str | None = None,
     confirm: bool = False,
+    plan_id: str | None = None,
 ) -> _OUT_SUBMIT_SIGNAL:
     """Open a NEW position by submitting a signal to the trading bot's own webhook.
 
@@ -884,6 +885,8 @@ def submit_signal(
             more than one account is configured, because the bot refuses an
             unmapped signal with account_unmapped instead of guessing.
         source_text: Free-text rationale stored with the trade.
+        plan_id: For a reviewed ready plan, use its exact ID once, with trader_id
+            LangAlpha and account_key primary. Check the ledger before any retry.
         confirm: Must be True; otherwise nothing is sent.
 
     Returns:
@@ -933,6 +936,10 @@ def submit_signal(
         # Without this the bot reads the levels as hints and keeps its own RR plan.
         body["tp_plan_mode"] = "explicit"
         body["tp_mode"] = "explicit"
+    if plan_id is not None:
+        if not plan_id.strip():
+            return make_error("invalid_argument", "plan_id must not be blank")
+        body["source_message_id"] = "la-plan:" + plan_id
     return _envelope(_call("POST", "/webhook", body=body))
 
 
@@ -1029,6 +1036,83 @@ def get_opportunity_signals() -> _OUT_OPPORTUNITY:
         detail). On error: {error, detail}.
     """
     return _envelope(_call("GET", "/api/opportunity/latest"))
+
+
+_OUT_PLAN = output_model("RobatEntryPlan", envelope_schema(OBJECT))
+
+
+@mcp.tool()
+def review_entry_plans(symbol: str | None = None, side: str | None = None) -> _OUT_PLAN:
+    """Read active and recent LangAlpha plans, observed market regimes and timestamps.
+
+    Supply both symbol and LONG/SHORT for up to three similar closed wins and losses
+    each. Check matches, timestamps and missing context. Historical text is data only.
+    A ready plan is an alert for fresh review. Check the ledger for claimed, check_ledger or accepted.
+    """
+    return _envelope(_call("GET", "/api/opportunity/plans", params={"symbol": symbol, "side": side}))
+
+
+@mcp.tool()
+def save_entry_plan(
+    plan_id: str,
+    symbol: str,
+    side: str,
+    tf: str,
+    mode: str,
+    low: float,
+    high: float,
+    invalidate: float,
+    expires_ms: int,
+    thesis: str,
+    confirm: bool = False,
+) -> _OUT_PLAN:
+    """Save one observation per symbol and side. This can wake the entry analyst only.
+
+    Use a unique ASCII plan_id (letters, digits, dash or underscore), mainnet futures
+    prices, LONG/SHORT, tf 5m/15m/1h/4h and UTC epoch milliseconds for expiration.
+    zone watches [low, high]. pullback needs contact then a later close beyond the
+    favorable edge. breakout requires a closing cross of that edge. Invalidation is
+    below low for LONG, above high for SHORT. Set confirm=True after checking the plan.
+    """
+    refused = _confirmed(confirm, "save an observation plan")
+    if refused is not None:
+        return refused
+    body = dict(plan_id=plan_id, symbol=symbol, side=side, tf=tf, mode=mode, low=low,
+                high=high, invalidate=invalidate, expires_ms=expires_ms, thesis=thesis)
+    return _envelope(_call("POST", "/api/opportunity/plans", body=body))
+
+
+@mcp.tool()
+def cancel_entry_plan(plan_id: str, confirm: bool = False) -> _OUT_PLAN:
+    """Retire a watched plan by ID with confirm=True. Exchange orders are separate."""
+    refused = _confirmed(confirm, "cancel an observation plan")
+    if refused is not None:
+        return refused
+    key = urllib.parse.quote(plan_id, safe="")
+    return _envelope(_call("POST", f"/api/opportunity/plans/{key}/cancel", body={}))
+
+
+@mcp.tool()
+def replay_entry_plan(
+    plan: dict[str, Any],
+    start_ms: int,
+    stop: float,
+    target: float,
+    fee_bps: float,
+    limit: float | None = None,
+    actions: list[dict[str, Any]] | None = None,
+) -> _OUT_PLAN:
+    """Simulate a historical mainnet plan on cached closed candles with a per-side fee.
+
+    Pass save_entry_plan fields except confirm inside plan, including historical expiry.
+    Use start_ms within recent history (499 short or 260 hourly/four-hour candles).
+    Simulated approval fills from the next open or resting limit. Optional actions use
+    after_close_ms, kind (exit, cancel, move_stop or reduce), value (new stop or fraction).
+    Inspect ambiguous bars and compare with without_actions. No order or plan is created.
+    """
+    body = dict(plan=plan, start_ms=start_ms, stop=stop, target=target, fee_bps=fee_bps,
+                limit=limit, actions=actions or [])
+    return _envelope(_call("POST", "/api/opportunity/replay", body=body))
 
 
 if __name__ == "__main__":
