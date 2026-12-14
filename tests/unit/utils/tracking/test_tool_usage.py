@@ -52,6 +52,9 @@ def test_tool_history_and_parallel_results_are_separate_from_billing():
             ])
         elif index == 1:
             messages.append(ToolMessage(content="abc", name="quotes", tool_call_id="id-0"))
+            messages.append(HumanMessage(
+                content="runtime reminder", additional_kwargs={"lc_source": "runtime_update"}
+            ))
 
     records = tracker.get_per_call_records()
     priced = calculate_cost_from_per_call_records(records)

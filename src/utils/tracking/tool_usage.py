@@ -45,11 +45,18 @@ def profile_input(messages: list[list[Any]]) -> CallProfile:
     tools: dict[str, ToolCounts] = {}
     after_tools = False
     for batch in messages:
-        boundary = next(
-            (i for i in range(len(batch) - 1, -1, -1)
-             if isinstance(batch[i], (AIMessage, HumanMessage))),
-            -1,
-        )
+        # The agent may append a reminder in the human role after a tool
+        # batch. These stamps belong to the request that received the results.
+        boundary = -1
+        for index in range(len(batch) - 1, -1, -1):
+            candidate = batch[index]
+            if isinstance(candidate, AIMessage) or (
+                isinstance(candidate, HumanMessage)
+                and candidate.additional_kwargs.get("lc_source")
+                not in ("runtime_update", "runtime_context", "market_watch")
+            ):
+                boundary = index
+                break
         names = {}
         for index, message in enumerate(batch):
             if isinstance(message, AIMessage):
