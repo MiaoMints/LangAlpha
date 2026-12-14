@@ -27,6 +27,7 @@ from src.utils.tracking.core import (
     PricingResolver,
     calculate_cost_from_per_call_records,
 )
+from src.utils.tracking.tool_usage import CallProfile, finish_profile, profile_input
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ class Attribution(TypedDict, total=False):
     pricing_model_id: str
     pricing_provider: str
     started_at: str
+    profile: CallProfile
 
 
 class UsageCarrier(Protocol):
@@ -291,6 +293,16 @@ class PerCallTokenTracker(BaseCallbackHandler):
     ) -> None:
         """Capture billing attribution from chat model metadata (preferred over on_llm_start)."""
         self._capture_run_metadata(run_id, metadata)
+        if messages:
+            try:
+                profile = profile_input(messages)
+            except Exception:  # noqa: BLE001 - optional diagnostics must never affect billing
+                logger.warning("Tool input profiling failed for run %s", run_id)
+                return
+            with self._lock:
+                entry = self._run_attribution.get(run_id)
+                if entry is not None:
+                    entry["profile"] = profile
 
     def _capture_run_metadata(
         self, run_id: UUID, metadata: Optional[Dict[str, Any]]
@@ -360,6 +372,11 @@ class PerCallTokenTracker(BaseCallbackHandler):
         )
         if record is None:
             return
+        if "profile" in attribution:
+            try:
+                record["profile"] = finish_profile(attribution["profile"], message)
+            except Exception:  # noqa: BLE001 - retain the measured usage on malformed tool calls
+                logger.warning("Tool output profiling failed for run %s", run_id)
         model_name = record["model_name"]
         usage_metadata = record["usage"]
 

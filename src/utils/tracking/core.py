@@ -2,7 +2,20 @@
 
 import copy
 import logging
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypedDict
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NamedTuple,
+    NotRequired,
+    Optional,
+    Tuple,
+    TypedDict,
+)
+
+if TYPE_CHECKING:
+    from .tool_usage import CallProfile
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +127,7 @@ class CallRecord(TypedDict):
     timestamp: str
     run_id: str
     parent_run_id: Optional[str]
+    profile: NotRequired["CallProfile"]
 
 
 class PricedCall(NamedTuple):
@@ -418,6 +432,8 @@ def calculate_cost_from_per_call_records(
             "run_id": record.get("run_id"),
             "parent_run_id": record.get("parent_run_id"),
         }
+        if "profile" in record:
+            call_cost_record["profile"] = record["profile"]
         if window:
             # Only for models priced by the hour, so the row does not carry a
             # window and a second stamp on every call of every other model.
