@@ -51,6 +51,7 @@ _MCP_SHARED_RUNTIME_FILES: tuple[str, ...] = (
 # every regular file ships so data seeds (e.g.
 # ``market_protocol/instruments.yaml``) can never silently drop.
 _SANDBOX_INTERNAL_PACKAGES: dict[str, str] = {
+    "robat_round": "src.robat_round",
     "data_client": "src.data_client",
     "market_protocol": "market_protocol",
     # The chart layer library agent code imports. Its render page

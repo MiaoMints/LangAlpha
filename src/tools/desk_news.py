@@ -90,12 +90,19 @@ async def get_desk_news(hours: int = 1, limit: int = 40) -> str:
     articles = data.get("results") or []
     rows: list[str] = []
     sources: set[str] = set()
-    for article in articles:
-        if not isinstance(article, dict):
-            continue
+    seen: set[tuple] = set()
+    dated = [a for a in articles if isinstance(a, dict)]
+    dated.sort(key=lambda a: _published_at(a) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    for article in dated:
         published = _published_at(article)
         if published is not None and published < cutoff:
             continue
+        # Keep independent corroboration, revisions, and all distinct source URLs.
+        key = (_source_name(article), str(article.get("article_url") or "").strip(),
+               " ".join(str(article.get("title") or "").split()))
+        if key in seen:
+            continue
+        seen.add(key)
         rows.append(_row(article))
         sources.add(_source_name(article))
         if len(rows) >= wanted:

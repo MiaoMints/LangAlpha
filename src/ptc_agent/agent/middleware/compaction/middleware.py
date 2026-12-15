@@ -81,6 +81,7 @@ from ptc_agent.agent.middleware.compaction.between_turns import (
     asked,
 )
 from ptc_agent.agent.middleware.compaction.brief import brief_cut
+from ptc_agent.agent.middleware.compaction.rounds import round_view
 from ptc_agent.agent.middleware.compaction.types import CompactionState, OffloadSettings
 from ptc_agent.agent.middleware.compaction.fitting import Fit, Fitted, reported_usage
 from ptc_agent.agent.middleware.compaction.compact import (
@@ -392,7 +393,13 @@ class CompactionMiddleware(AgentMiddleware):
 
         view = await self._read_view(request)
         estimate = self._estimate(request.model)
-        reading = await context_tokens(request.state, view, estimate, functools.partial(self._ahead, request))
+        measured_state = request.state
+        if request.state.get("_run_first_call") and any(
+            isinstance(m, AIMessage) and m.response_metadata.get("journal_view") for m in view
+        ):
+            # The provider measured the previous, unrolled turn.
+            measured_state = {**request.state, "_cached_input_tokens": 0}
+        reading = await context_tokens(measured_state, view, estimate, functools.partial(self._ahead, request))
         tokens = reading.tokens
         # A stale system prompt stays while any thinking it bound is in view,
         # so at a turn start the summary keeps none: its own request still
@@ -1132,13 +1139,15 @@ class CompactionMiddleware(AgentMiddleware):
     async def view(self, messages: list[AnyMessage], state: Mapping[str, Any]) -> list[AnyMessage]:
         """What this agent's model is sent of ``messages``: what the summary
         trigger counts, and so what the scratchpad's fill counts too."""
-        return await offload_view(
+        target = self._transcript_target()
+        view = await offload_view(
             messages,
             state,
             max_length=self._offload.max_length,
-            transcript=self._transcript_target(),
+            transcript=target,
             shell=shell_reads_transcripts(self._backend),
         )
+        return round_view(view, messages, state, target)
 
     async def _read_view(self, request: ModelRequest) -> list[AnyMessage]:
         """The view of ``request``'s messages, read ahead for the counts
