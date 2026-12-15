@@ -176,6 +176,27 @@ async def _streams(**_):
     yield "event: message_chunk\ndata: {}\n\n"
 
 
+@pytest.mark.asyncio
+async def test_round_bookkeeping_only_applies_to_opted_in_firings():
+    from ptc_agent.agent.middleware.runtime_context.turn import (
+        parse_surface,
+        render_surface_rules,
+    )
+
+    for header in ("entry", "review", "patrol", "market", "other"):
+        instruction = f"[LA-ROUND/1:{header}]\nread batch\n[/LA-ROUND]\nfull rules"
+        with _firing([_streams]) as fx:
+            await AutomationExecutor().execute(_automation(instruction=instruction), _EXEC)
+        request = fx.astream.call_args.kwargs["request"]
+        assert request.messages[0].content == instruction
+        rendered = render_surface_rules(
+            parse_surface("web"), request.origin.type, False, request.surface_rules
+        )
+        assert "An automation" in rendered
+        assert ("Skip UpdatePlan" in rendered) == (header != "other")
+    assert executor_mod._round_surface_rules("[LA-ROUND/1:entry]\nunfinished") is None
+
+
 def _loses(exc):
     async def turn(**_):
         raise exc

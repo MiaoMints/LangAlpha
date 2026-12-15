@@ -516,6 +516,28 @@ _MIN_ROTATE_AFTER_TURNS = 2
 _MAX_ROTATE_AFTER_TURNS = 100
 
 
+def _round_surface_rules(instruction: str) -> str | None:
+    """Give opted-in recurring jobs one persistent record per run."""
+    header, _, body = instruction.partition("\n")
+    if header not in {
+        "[LA-ROUND/1:entry]",
+        "[LA-ROUND/1:review]",
+        "[LA-ROUND/1:patrol]",
+        "[LA-ROUND/1:market]",
+    } or "\n[/LA-ROUND]\n" not in body:
+        return None
+    return (
+        "This is one run of an existing recurring task. Its specified workflow, "
+        "journal or report and handoff state satisfy the task plan, scratchpad "
+        "checkpoint and workspace index requirements. Skip UpdatePlan, progress "
+        "messages, separate checkpoint notes and routine agent.md edits. "
+        "Keep all required evidence, checks, decision records, alerts and deliverables. "
+        "Batch independent reads. Reuse complete results within this run and reopen "
+        "only missing, conflicting or stale details. Always refresh live data before "
+        "an action and verify the result afterwards. Follow the task's delivery rules."
+    )
+
+
 def _rotate_after_turns(automation: Dict[str, Any]) -> Optional[int]:
     """How many turns one thread serves before a 'new' automation rotates.
 
@@ -1465,6 +1487,7 @@ class AutomationExecutor:
             request = ChatRequest(
                 workspace_id=firing.workspace_id,
                 messages=[ChatMessage(role="user", content=instruction)],
+                surface_rules=_round_surface_rules(instruction),
                 llm_model=automation.get("llm_model"),
                 additional_context=additional_context,
                 origin=ThreadOrigin(
