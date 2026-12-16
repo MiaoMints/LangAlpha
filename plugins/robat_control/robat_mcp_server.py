@@ -1101,6 +1101,8 @@ def record_decision(
     old_stop: float | None = None,
     new_stop: float | None = None,
     confirm: bool = False,
+    intent_plan_id: str | None = None,
+    intent_prices: list[float] | None = None,
 ) -> _OUT_PLAN:
     """Journal a current LangAlpha observation for 1h and 4h review. No trading action.
 
@@ -1108,6 +1110,8 @@ def record_decision(
     max 96), LONG/SHORT and wait, skip, enter, cancel, hold, move_stop, reduce or exit.
     Give the contemporaneous reason (400 chars) and optional news reference (200).
     Only move_stop requires both prices. Saved plans already record the wait.
+    For a concrete wait/skip on an active plan pass intent_plan_id and
+    intent_prices=[limit, stop, first target]. Never reconstruct missing prices.
     Set confirm=True to save. Retry with identical arguments. Server time is used.
     """
     refused = _confirmed(confirm, "record a research observation")
@@ -1115,6 +1119,8 @@ def record_decision(
         return refused
     body = dict(decision_id=decision_id, symbol=symbol, side=side, action=action,
                 reason=reason, news=news, old_stop=old_stop, new_stop=new_stop)
+    if intent_plan_id is not None or intent_prices is not None:
+        body.update(intent_plan_id=intent_plan_id, intent_prices=intent_prices)
     return _envelope(_call("POST", "/api/opportunity/decisions", body=body))
 
 
@@ -1131,6 +1137,7 @@ def save_entry_plan(
     expires_ms: int,
     thesis: str,
     confirm: bool = False,
+    intent_prices: list[float] | None = None,
 ) -> _OUT_PLAN:
     """Save one observation per symbol and side. This can wake the entry analyst only.
 
@@ -1138,13 +1145,19 @@ def save_entry_plan(
     prices, LONG/SHORT, tf 5m/15m/1h/4h and UTC epoch milliseconds for expiration.
     zone watches [low, high]. pullback needs contact then a later close beyond the
     favorable edge. breakout requires a closing cross of that edge. Invalidation is
-    below low for LONG, above high for SHORT. Set confirm=True after checking the plan.
+    below low for LONG, above high for SHORT. For a thesis allowing pullback
+    AND continuation, auto freezes eligible adaptive routes or returns pullback
+    with a reason. adaptive requires distinct fresh routes. Check saved mode/routes.
+    Optional intent_prices=[limit, stop, first target] freezes a concrete scenario
+    for research only. Omit incomplete prices. Set confirm=True after checking the plan.
     """
     refused = _confirmed(confirm, "save an observation plan")
     if refused is not None:
         return refused
     body = dict(plan_id=plan_id, symbol=symbol, side=side, tf=tf, mode=mode, low=low,
                 high=high, invalidate=invalidate, expires_ms=expires_ms, thesis=thesis)
+    if intent_prices is not None:
+        body["intent_prices"] = intent_prices
     return _envelope(_call("POST", "/api/opportunity/plans", body=body))
 
 

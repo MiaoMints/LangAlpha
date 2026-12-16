@@ -230,9 +230,27 @@ async def _snapshot(
     return rows
 
 
+async def _flash_get(
+    client: httpx.AsyncClient, url: str, *, timeout: float, **kwargs: Any
+) -> httpx.Response:
+    """Retry a transient wire timeout once within the original polling budget."""
+    async with asyncio.timeout(timeout):
+        try:
+            return await client.get(url, timeout=timeout / 2, **kwargs)
+        except (httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+            await asyncio.sleep(0.2)
+            response = await client.get(url, timeout=timeout, **kwargs)
+            if response.is_success:
+                logger.info(
+                    "cn_desk.retry_recovered | host=%s reason=%s",
+                    urlsplit(url).hostname, type(exc).__name__,
+                )
+            return response
+
+
 async def _jin10(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    response = await client.get(_JIN10, headers=_JIN10_HEADERS, timeout=8.0)
+    response = await _flash_get(client, _JIN10, headers=_JIN10_HEADERS, timeout=8.0)
     response.raise_for_status()
     for item in (response.json() or {}).get("data") or []:
         content = str((item.get("data") or {}).get("content") or "").strip()
@@ -255,7 +273,7 @@ async def _jin10(client: httpx.AsyncClient) -> list[dict[str, Any]]:
 
 async def _wallstcn(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    response = await client.get(_WALLSTCN, timeout=8.0)
+    response = await _flash_get(client, _WALLSTCN, timeout=8.0)
     response.raise_for_status()
     items = ((response.json() or {}).get("data") or {}).get("items") or []
     for item in items:
@@ -331,8 +349,8 @@ def _cls_sign(query: dict[str, str]) -> dict[str, str]:
 async def _cls(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """Cailianpress telegraph. The list row already carries the paragraph."""
     rows: list[dict[str, Any]] = []
-    response = await client.get(
-        _CLS, params=_cls_sign({**_CLS_QUERY, "rn": "30"}), timeout=10.0
+    response = await _flash_get(
+        client, _CLS, params=_cls_sign({**_CLS_QUERY, "rn": "30"}), timeout=10.0
     )
     response.raise_for_status()
     payload = (response.json() or {}).get("data") or {}

@@ -186,3 +186,36 @@ async def test_refresh_keeps_full_page_in_sync_with_its_cursor(monkeypatch):
     data = service._cache.set.await_args.args[0]
     assert [row["id"] for row in data["results"]] == ["a", "b", "c", "tail"]
     assert data["next_cursor"] == data["results"][2]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.ReadTimeout])
+async def test_flash_timeout_recovers_inside_one_lease(cache, failure):
+    calls = []
+
+    def handle(request):
+        calls.append(request.url)
+        if len(calls) == 1:
+            raise failure("transient")
+        return httpx.Response(200, json={"data": {"items": [
+            {"id": 7, "content_text": "recovered", "display_time": 1797249600}
+        ]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        rows = await desk._snapshot("wallstcn", desk._wallstcn, http)
+        assert [r["id"] for r in rows] == ["cnd-wscn-7"]
+        assert await desk._snapshot("wallstcn", desk._wallstcn, http) == rows
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+@pytest.mark.asyncio
+async def test_flash_never_retries_rate_limit_or_renews_stale_cache(cache):
+    client, values = cache
+    values["cndesk:cls"] = [_row("last", 300)]
+    get = AsyncMock(return_value=httpx.Response(
+        429, request=httpx.Request("GET", desk._CLS), headers={"Retry-After": "1800"}
+    ))
+    rows = await desk._snapshot("cls", desk._cls, AsyncMock(get=get))
+    assert [r["id"] for r in rows] == ["last"]
+    assert get.await_count == 1
+    client.set.assert_awaited_once_with("cndesk:cls:poll", True, ttl=1800)
