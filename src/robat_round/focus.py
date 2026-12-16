@@ -2,10 +2,24 @@
 
 import hashlib
 import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import SHANGHAI, SYMBOLS, _all_pages, _now, _read, _table, collect
+from . import (
+    SHANGHAI,
+    SYMBOLS,
+    _all_pages,
+    _entry_memory,
+    _memory,
+    _now,
+    _plans,
+    _read,
+    _table,
+    collect,
+)
 
 GUIDES = (
     "recovery",
@@ -56,6 +70,18 @@ def _project(table, fields):
     }
 
 
+def _plan_tables(data):
+    plans = dict(data)
+    for key in ("active", "recent"):
+        plans[key] = _table(
+            [
+                {k: v for k, v in row.items() if k not in ("context", "thesis")}
+                for row in plans[key]
+            ]
+        )
+    return plans
+
+
 def compact(snapshot):
     result = dict(snapshot)
     market = dict(result["market"])
@@ -76,15 +102,7 @@ def compact(snapshot):
             "quantity executed_qty avg_price order_type created_at updated_at first_fill_at last_fill_at",
         )
     if result.get("plans"):
-        plans = dict(result["plans"])
-        for key in ("active", "recent"):
-            plans[key] = _table(
-                [
-                    {k: v for k, v in row.items() if k not in ("context", "thesis")}
-                    for row in plans[key]
-                ]
-            )
-        result["plans"] = plans
+        result["plans"] = _plan_tables(result["plans"])
     if result.get("history"):
         history = result["history"]
         result["history"] = {
@@ -148,7 +166,7 @@ def bars(symbol, interval, limit=20):
     return rows
 
 
-def refresh(*sources):
+def refresh(*sources, emit=False):
     """One fresh pass over requested sources. A failed read stays explicit."""
     reads = {
         "positions": lambda: _read(
@@ -159,6 +177,7 @@ def refresh(*sources):
         "risk": lambda: _read("get_risk_view"),
         "accounts": lambda: _read("list_accounts"),
         "signals": lambda: _read("get_opportunity_signals"),
+        "plans": lambda: _plans(_read("review_entry_plans")),
     }
     if not sources or not set(sources).issubset(reads):
         raise ValueError("specify read sources: " + ", ".join(reads))
@@ -171,6 +190,31 @@ def refresh(*sources):
             result[name] = None
             result["errors"][name] = type(exc).__name__
     result["finished_ms"] = _now()
+    if emit:
+        display = dict(result)
+        display["return_types"] = (
+            "orders/active: lists of dicts; positions.positions: list"
+        )
+        if display.get("plans"):
+            display["plans"] = _plan_tables(display["plans"])
+        for name in ("orders", "active"):
+            if display.get(name):
+                display[name] = _table(
+                    [
+                        {k: v for k, v in row.items() if k != "raw_order_json"}
+                        for row in display[name]
+                    ]
+                )
+        _emit("LA-LIVE/1", display)
+    return result
+
+
+def journal(*, emit=True):
+    """Read the last verified handoff without replaying earlier rounds."""
+    memory = _memory(Path("auto_entry"), datetime.now(SHANGHAI).date())
+    result = _entry_memory(memory)
+    if emit:
+        _emit("LA-HANDOFF/1", result)
     return result
 
 
@@ -205,6 +249,12 @@ def first():
             result = {"as_of_ms": plans["as_of_ms"], **pending}
             _emit("PENDING_FIRST", result)
             guide("pending")
+            print(
+                "Use from robat_round.focus import batch, journal; "
+                "batch(*pairs, sources=('orders','positions','risk')) includes "
+                "round_snapshot --detail, candidates and fresh reads. "
+                "journal() returns historical checks. Prioritize urgent protection."
+            )
             return result
     except Exception as exc:  # noqa: BLE001 - print no raw exceptions
         print("priority reads incomplete, recheck", type(exc).__name__)
@@ -348,3 +398,52 @@ def candidates(*pairs, emit=True):
             if emit:
                 _emit(key, results[key])
     return results
+
+
+def _deep(symbols):
+    """Run the existing detail-only panel once, preserving every section."""
+    process = subprocess.run(
+        [sys.executable, "-B", "quant_panel/round_snapshot.py", "--detail", *symbols],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=True,
+    )
+    if not process.stdout.strip():
+        raise ValueError("empty detail")
+    return process.stdout
+
+
+def batch(*pairs, sources=(), deep=True, emit=True):
+    """Compare selected sides alongside one detail panel and a fresh account read."""
+    pairs = list(dict.fromkeys((symbol, side) for symbol, side in pairs))
+    if not pairs or any(
+        s not in SYMBOLS or d not in ("LONG", "SHORT") for s, d in pairs
+    ):
+        raise ValueError("expected (symbol, side) pairs")
+    symbols = list(dict.fromkeys(s for s, _ in pairs))
+    result = {"started_ms": _now(), "errors": {}}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        panel = pool.submit(_deep, symbols) if deep else None
+        result["candidates"] = candidates(*pairs, emit=emit)
+        for key, row in result["candidates"].items():
+            if "recheck" in row:
+                result["errors"][key] = row["recheck"]
+        if panel:
+            try:
+                result["detail"] = panel.result()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                result["errors"]["detail"] = type(exc).__name__
+                if emit:
+                    _emit("DETAIL_RECHECK", {"symbols": symbols, **result["errors"]})
+            else:
+                if "SECTION_ERROR" in result["detail"]:
+                    result["errors"]["detail"] = "SECTION_ERROR"
+                if emit:
+                    print(result["detail"])
+    # Sample after the potentially slow panel, not before it.
+    if sources:
+        result["live"] = refresh(*sources, emit=emit)
+        result["errors"].update(result["live"]["errors"])
+    result["finished_ms"] = _now()
+    return result

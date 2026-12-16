@@ -7,6 +7,7 @@ from hashlib import sha256
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from ptc_agent.agent.middleware.compaction.entry_reads import entry_view
 from ptc_agent.agent.middleware.runtime_context import pending_review
 from ptc_agent.agent.middleware.runtime_context.durable import (
     runtime_update_from_message,
@@ -98,7 +99,11 @@ def round_view(view, messages, state, target):
     if header not in HEADERS or "\n[/LA-ROUND]\n" not in prompt:
         return view
     starts = [i for i, message in enumerate(view) if is_run_boundary_message(message)]
-    if len(starts) < 2 or checked_thinking_end(view):
+    if checked_thinking_end(view):
+        return view
+    if header == "[LA-ROUND/1:entry]" and "[ENTRY-FOCUS/1]" in prompt:
+        view = entry_view(view, starts[-1])
+    if len(starts) < 2:
         return view
     review = header == "[LA-ROUND/1:review]"
     legacy = set()

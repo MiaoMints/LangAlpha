@@ -248,14 +248,28 @@ def _memory(folder, today, *, review=False):
 
 
 def _entry_memory(memory):
-    """Keep the journal pointer for fact checks without replaying free text."""
+    """Carry only outstanding checks, never the old decision or its rationale."""
     prior = memory.get("previous_only")
     result = {k: memory[k] for k in ("invalid", "check_original") if k in memory}
     if prior:
+        state = prior["state"]
         result["previous_only"] = {
             "source": prior["source"],
-            "at": datetime.fromisoformat(prior["state"]["at"]).isoformat(),
+            "at": datetime.fromisoformat(state["at"]).isoformat(),
         }
+        if not result.get("check_original"):
+            checks = {
+                key: state[key]
+                for key in ("wait", "invalidate", "pending")
+                if key in state
+            }
+            if checks:
+                result["previous_only"]["untrusted_checks"] = checks
+    if "check_original" in result:
+        # A partial append must be investigated even when a valid older state exists.
+        result["recheck_from_line"] = (
+            int(prior["source"].rsplit(":", 1)[1]) + 1 if prior else 1
+        )
     return result
 
 
