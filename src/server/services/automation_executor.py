@@ -527,6 +527,19 @@ def _round_surface_rules(instruction: str) -> str | None:
     } or "\n[/LA-ROUND]\n" not in body:
         return None
     guard = "[ROBAT-REVIEWED-MEMORY] " if header == "[LA-ROUND/1:entry]" else ""
+    if guard and "[ENTRY-FOCUS/1]" in body:
+        guard += (
+            "In ExecuteCode import refresh, bars, state_line from robat_round.focus. "
+            "first() prints and returns the priority dict or overview. guide(*names) prints "
+            "and returns text. Use emit=False on guide/overview/candidates for silent access. "
+            "For live rechecks batch only needed sources: refresh('orders','positions','active',"
+            "'risk','accounts','signals') returns a dict; check errors and sampled_ms. "
+            "orders and active are all-page lists, positions['positions'] includes mark_price. "
+            "bars(symbol,'5m',20) returns a list of closed candles. tools.robat has no get_quote. "
+            "Keep required live bid/ask checks separate. Print relevant fields only. "
+            "Use state_line(state_dict) at journal append time for the entire LA_STATE line "
+            "with current Shanghai timestamp. Read only referenced journal lines when needed. "
+        )
     return guard + (
         "This is one run of an existing recurring task. Its specified workflow, "
         "journal or report and handoff state satisfy the task plan, scratchpad "

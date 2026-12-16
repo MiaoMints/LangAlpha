@@ -2,9 +2,10 @@
 
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 
-from . import SYMBOLS, _read, _table, collect
+from . import SHANGHAI, SYMBOLS, _all_pages, _now, _read, _table, collect
 
 GUIDES = (
     "recovery",
@@ -23,7 +24,7 @@ GUIDE_FILE = Path("auto_entry/entry_focus_v1.json")
 GUIDE_SHA256 = "fc1097b611af49716765e1a8fe570cb1dc515b7b0c3bd25cb0ae93afb945faca"
 
 
-def guide(*names):
+def guide(*names, emit=True):
     """Read the verified guide pack only from the current private workspace."""
     if not set(names).issubset(GUIDES):
         raise ValueError("unknown guide")
@@ -31,8 +32,10 @@ def guide(*names):
     if hashlib.sha256(payload).hexdigest() != GUIDE_SHA256:
         raise ValueError("guide version mismatch")
     guides = json.loads(payload)
-    for name in dict.fromkeys(names):
-        print(name, guides[name])
+    text = "\n".join(f"{name} {guides[name]}" for name in dict.fromkeys(names))
+    if emit and text:
+        print(text)
+    return text
 
 
 def _emit(name, value):
@@ -94,6 +97,83 @@ def compact(snapshot):
     return result
 
 
+def state_line(state):
+    """Format the journal handoff at write time, without modifying any files."""
+    required = {
+        "plans",
+        "positions",
+        "orders",
+        "risk",
+        "invalidate",
+        "decision",
+        "wait",
+        "pending",
+    }
+    if not isinstance(state, dict) or not required.issubset(state):
+        raise ValueError("incomplete handoff")
+    record = {**state, "at": datetime.now(SHANGHAI).isoformat(timespec="seconds")}
+    return "LA_STATE " + json.dumps(
+        record, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+
+
+def bars(symbol, interval, limit=20):
+    """Return the actual closed rows, not the paged envelope or a live quote."""
+    if symbol not in SYMBOLS or not 3 <= limit <= 300:
+        raise ValueError("invalid bars request")
+    interval = interval.lower()
+    data = _read(
+        "get_symbol_bars",
+        symbol=symbol,
+        interval=interval,
+        limit=limit,
+        account_key="primary",
+    )
+    rows = data.get("bars")
+    if (
+        data.get("symbol") != symbol
+        or data.get("interval") != interval
+        or not isinstance(rows, list)
+        or not rows
+        or data.get("count") != len(rows)
+    ):
+        raise ValueError("missing or mismatched bars")
+    last = 0
+    now = _now()
+    for row in rows:
+        end = row.get("close_time")
+        if type(end) is not int or not last < end < now:
+            raise ValueError("invalid bar sequence")
+        last = end
+    return rows
+
+
+def refresh(*sources):
+    """One fresh pass over requested sources. A failed read stays explicit."""
+    reads = {
+        "positions": lambda: _read(
+            "get_trader_open_positions", trader_id="LangAlpha", account_key="primary"
+        ),
+        "orders": lambda: _all_pages("list_open_orders"),
+        "active": lambda: _all_pages("list_active_positions"),
+        "risk": lambda: _read("get_risk_view"),
+        "accounts": lambda: _read("list_accounts"),
+        "signals": lambda: _read("get_opportunity_signals"),
+    }
+    if not sources or not set(sources).issubset(reads):
+        raise ValueError("specify read sources: " + ", ".join(reads))
+    result = {"started_ms": _now(), "sampled_ms": {}, "errors": {}}
+    for name in dict.fromkeys(sources):
+        try:
+            result[name] = reads[name]()
+            result["sampled_ms"][name] = _now()
+        except Exception as exc:  # noqa: BLE001 - keep failure distinct from an empty list
+            result[name] = None
+            result["errors"][name] = type(exc).__name__
+    result["finished_ms"] = _now()
+    return result
+
+
 def overview(*, emit=True):
     snapshot = compact(collect("entry"))
     if emit:
@@ -108,24 +188,24 @@ def first():
         if exits:
             _emit("PROFIT_EXIT", exits)
             guide("position")
-            _emit(
-                "positions",
-                _read(
-                    "get_trader_open_positions",
-                    trader_id="LangAlpha",
-                    account_key="primary",
-                ),
+            positions = _read(
+                "get_trader_open_positions",
+                trader_id="LangAlpha",
+                account_key="primary",
             )
-            _emit("risk", _read("get_risk_view"))
-            return
+            _emit("positions", positions)
+            risk = _read("get_risk_view")
+            _emit("risk", risk)
+            return {"priority_exits": exits, "positions": positions, "risk": risk}
         plans = _read("review_entry_plans")
         pending = plans["learning"]["pending_review"]
         if pending.get("status") != "ledger_snapshot":
             raise ValueError("unavailable ledger")
         if pending["orders"]:
-            _emit("PENDING_FIRST", {"as_of_ms": plans["as_of_ms"], **pending})
+            result = {"as_of_ms": plans["as_of_ms"], **pending}
+            _emit("PENDING_FIRST", result)
             guide("pending")
-            return
+            return result
     except Exception as exc:  # noqa: BLE001 - print no raw exceptions
         print("priority reads incomplete, recheck", type(exc).__name__)
         guide("recovery")
