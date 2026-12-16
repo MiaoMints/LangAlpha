@@ -76,6 +76,50 @@ async def test_auditor_only_accepts_a_closed_vocabulary():
         assert "private" not in service.complete.call_args.kwargs["user_prompt"]
 
 
+@pytest.mark.asyncio
+async def test_review_can_finish_after_25_seconds_within_its_lease(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from src.server.app import setup
+    from src.server.database import workspace_file
+    from src.server.services import robat_review
+
+    deadlines = []
+    receipts = []
+
+    @asynccontextmanager
+    async def timeout(seconds):
+        deadlines.append(seconds)
+        yield
+
+    async def classify(**kwargs):
+        if deadlines[0] <= 30:
+            raise TimeoutError
+        return '{"verdict":"unsupported","basis":"execution"}'
+
+    def respond(request):
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(200, json={"lease": "test", "evidence": {"side": "SHORT"}})
+        receipts.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    service = SimpleNamespace(complete=AsyncMock(side_effect=classify))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test/")
+    monkeypatch.setattr(robat_review, "asyncio", SimpleNamespace(timeout=timeout))
+    monkeypatch.setattr(robat_review, "httpx", SimpleNamespace(AsyncClient=lambda **kw: client))
+    monkeypatch.setattr(workspace_file, "get_file", AsyncMock(return_value=None))
+    monkeypatch.setattr(setup, "llm_service", service)
+    monkeypatch.setenv("ROBAT_API_TOKEN", "unit")
+    await robat_review.review_dispute(
+        {"automation_id": robat_review.ENTRY_JOB, "user_id": "u", "workspace_id": "w"},
+        has_byok=True,
+    )
+    assert receipts == [{"lease": "test", "verdict": "unsupported", "basis": "execution"}]
+    assert deadlines[0] < 60
+    service.complete.assert_awaited_once()
+    assert service.complete.call_args.kwargs["reasoning_effort"] == "none"
+
+
 def test_limit_offset_does_not_imply_a_fill(monkeypatch):
     from src.robat_round import mechanics
 
