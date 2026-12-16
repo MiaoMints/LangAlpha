@@ -526,7 +526,8 @@ def _round_surface_rules(instruction: str) -> str | None:
         "[LA-ROUND/1:market]",
     } or "\n[/LA-ROUND]\n" not in body:
         return None
-    return (
+    guard = "[ROBAT-REVIEWED-MEMORY] " if header == "[LA-ROUND/1:entry]" else ""
+    return guard + (
         "This is one run of an existing recurring task. Its specified workflow, "
         "journal or report and handoff state satisfy the task plan, scratchpad "
         "checkpoint and workspace index requirements. Skip UpdatePlan, progress "
@@ -1541,6 +1542,10 @@ class AutomationExecutor:
                     f"[AUTOMATION_EXEC] Workflow complete: "
                     f"execution_id={execution_id} events={event_count}"
                 )
+                if instruction.startswith(("[LA-ROUND/1:entry]\n", "[LA-ROUND/1:review]\n")):
+                    from src.server.services.robat_review import review_dispute
+
+                    await review_dispute(automation, has_byok=has_byok)
                 return True
             firing.run_id = None
             fresh = await self._wait_for_thread(

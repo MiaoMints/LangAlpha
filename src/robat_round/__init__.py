@@ -247,6 +247,18 @@ def _memory(folder, today, *, review=False):
     return {"previous_only": None}
 
 
+def _entry_memory(memory):
+    """Keep the journal pointer for fact checks without replaying free text."""
+    prior = memory.get("previous_only")
+    result = {k: memory[k] for k in ("invalid", "check_original") if k in memory}
+    if prior:
+        result["previous_only"] = {
+            "source": prior["source"],
+            "at": datetime.fromisoformat(prior["state"]["at"]).isoformat(),
+        }
+    return result
+
+
 def _plans(data):
     learning = dict(data["learning"])
     decisions = learning.get("decisions")
@@ -272,8 +284,8 @@ def _plans(data):
         }
     return {
         "as_of_ms": data["as_of_ms"],
-        "active": data["active"],
-        "recent": data["recent"],
+        "active": [{k: v for k, v in row.items() if k != "thesis"} for row in data["active"]],
+        "recent": [{k: v for k, v in row.items() if k != "thesis"} for row in data["recent"]],
         "learning": learning,
     }
 
@@ -393,10 +405,16 @@ def collect(mode="entry"):
                     "closed", lambda: _page(result["closed"], closed=True)
                 )
             if mode == "entry":
-                result["lessons"] = sample(
-                    "lessons",
-                    lambda: (folder / "LESSONS.md").read_text(encoding="utf-8"),
-                )
+                if result["memory"] is not None:
+                    result["memory"] = _entry_memory(result["memory"])
+                learning = (result["plans"] or {}).get("learning", {})
+                result["lessons"] = {"status": "withheld"}
+                if learning.get("status") == "advisory_only" and not learning.get("pinned"):
+                    result["lessons"] = {
+                        "status": "evidence_only",
+                        "version": learning.get("version"),
+                        "references": "plans.learning.quality",
+                    }
                 if result["history"] is not None:
                     result["history"] = sample(
                         "history", lambda: _page(result["history"])

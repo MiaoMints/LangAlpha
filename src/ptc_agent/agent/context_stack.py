@@ -80,6 +80,13 @@ def build_context_middleware(
     more than anyone's, and the turn row alone stamps the sender's zone.
     """
     turn = turn_context or TurnContext()
+    # Entry jobs have a separate, evidence-backed memory. Avoid injecting
+    # mutable workspace prose or profile notes into the trading baseline.
+    if (turn.surface_rules or "").startswith("[ROBAT-REVIEWED-MEMORY] ") and (
+        workspace and workspace.name == "AI\u5206\u6790"
+    ):
+        session = None
+        sources = None
     preferred_market = _preferred_market(user_profile, user_data_counts)
     return ContextMiddleware(
         turn=TurnContextMiddleware(
