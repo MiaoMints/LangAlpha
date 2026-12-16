@@ -116,7 +116,57 @@ async def _assess(service, automation, evidence):
     return batch.assessments
 
 
-async def _prepare(client, service, automation):
+async def _opinions(service, automation, evidence, rows):
+    candidates = evidence["candidates"]
+    try:
+        async with asyncio.timeout(75):
+            assessments = await _assess(service, automation, evidence)
+        for opinion in assessments:
+            index = opinion.index
+            candidate = candidates[index]
+            if not (
+                candidate["pulse_5m"]
+                and candidate["structure"]
+                and candidate["quote_ms"]
+            ):
+                rows[index].update(view="insufficient", basis="missing")
+            else:
+                rows[index].update(view=opinion.view, basis=opinion.basis)
+        return True
+    except Exception as exc:  # noqa: BLE001 - retain facts on provider failure
+        logger.warning("robat_entry.assessment_failed type=%s", type(exc).__name__)
+        return False
+
+
+async def _late_review(service, automation, evidence, rows):
+    started = monotonic()
+    if not await _opinions(service, automation, evidence, rows):
+        return None
+    stamp = evidence["as_of_ms"]
+    summary = {
+        "status": "advisory_only",
+        "as_of_ms": stamp,
+        "review_first": [
+            _pick(
+                row,
+                "entry_row created_ms symbol side limit status executed_qty view basis",
+            )
+            for row in sorted(rows, key=_priority)
+        ],
+    }
+    logger.info(
+        "robat_entry.assessed orders=%d ms=%d",
+        len(rows),
+        int((monotonic() - started) * 1000),
+    )
+    return stamp, (
+        "ENTRY-FOCUS/1 Independent opinion only. Match the original snapshot and recheck live "
+        "order identity, status, fills and market before use. Ignore changed or stale entries. "
+        + json.dumps(summary, separators=(",", ":"), allow_nan=False)
+    )
+
+
+async def _prepare(client, service, automation, *, run_id):
     latest = (await client.get("latest")).raise_for_status().json()
     if latest.get("priority_exits"):
         return {"status": "exit_first"}
@@ -151,28 +201,19 @@ async def _prepare(client, service, automation):
     evidence = {**result, "candidates": candidates}
     result["status"] = "manual_review"
     if service is not None:
-        try:
-            async with asyncio.timeout(12):
-                assessments = await _assess(service, automation, evidence)
-            for opinion in assessments:
-                index = opinion.index
-                candidate = candidates[index]
-                if not (
-                    candidate["pulse_5m"]
-                    and candidate["structure"]
-                    and candidate["quote_ms"]
-                ):
-                    rows[index].update(view="insufficient", basis="missing")
-                else:
-                    rows[index].update(view=opinion.view, basis=opinion.basis)
-            result["status"] = "advisory_only"
-        except Exception as exc:  # noqa: BLE001 - retain facts on provider failure
-            logger.warning("robat_entry.assessment_failed type=%s", type(exc).__name__)
+        from ptc_agent.agent.middleware.runtime_context import pending_review
+
+        # No wait on the model path. Never mutate the initial facts in flight.
+        pending_review.start(
+            run_id,
+            _late_review(service, automation, evidence, [dict(row) for row in rows]),
+        )
+        result["independent"] = "in_progress_do_not_wait"
     result["review_first"] = sorted(rows, key=_priority)
     return result
 
 
-async def entry_context(automation, *, has_byok):
+async def entry_context(automation, *, has_byok, run_id):
     if str(automation.get("automation_id")) != ENTRY_JOB:
         return None
     started = monotonic()
@@ -180,7 +221,7 @@ async def entry_context(automation, *, has_byok):
         from src.server.app import setup
 
         async with (
-            asyncio.timeout(17),
+            asyncio.timeout(5),
             httpx.AsyncClient(
                 base_url="http://127.0.0.1:8000/api/opportunity/",
                 headers={"X-Token": os.environ["ROBAT_API_TOKEN"].strip()},
@@ -189,7 +230,10 @@ async def entry_context(automation, *, has_byok):
             ) as client,
         ):
             result = await _prepare(
-                client, setup.llm_service if has_byok else None, automation
+                client,
+                setup.llm_service if has_byok else None,
+                automation,
+                run_id=run_id,
             )
         content = json.dumps(result, separators=(",", ":"), allow_nan=False)
     except Exception as exc:  # noqa: BLE001 - never interpret transport errors as empty orders

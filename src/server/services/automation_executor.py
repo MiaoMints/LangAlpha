@@ -1453,6 +1453,7 @@ class AutomationExecutor:
         # TODO(layering): sanctioned services→handlers residual: automation
         # is an alternate run driver; fixing this means moving the run
         # entrypoints into services/runs/ with handlers as thin adapters.
+        from ptc_agent.agent.middleware.runtime_context import pending_review
         from src.server.handlers.chat import astream_ptc_workflow
 
         entry_attempted = False
@@ -1461,6 +1462,10 @@ class AutomationExecutor:
             user_id = automation["user_id"]
             recorded_as = carried_recorded_as(automation)
             instruction = automation["instruction"]
+            # Generate run_id locally: automations don't pass through the
+            # HTTP handler that normally creates it. Per-turn keying for
+            # BTM / persistence / Redis stream.
+            firing.run_id = str(uuid4())
             additional_context = automation.get("additional_context")
             if instruction.startswith("[LA-ROUND/1:entry]\n") and "[ENTRY-FOCUS/1]" in instruction:
                 from src.server.services.robat_entry import entry_context
@@ -1468,7 +1473,7 @@ class AutomationExecutor:
                 # A lost admission race can outlive the snapshot. Never replay it.
                 if not entry_attempted:
                     entry_attempted = True
-                    focus = await entry_context(automation, has_byok=has_byok)
+                    focus = await entry_context(automation, has_byok=has_byok, run_id=firing.run_id)
                     if focus:
                         additional_context = [
                             *(additional_context or []),
@@ -1512,10 +1517,6 @@ class AutomationExecutor:
                 ),
                 checked_computer_id=firing.checked_computer_id,
             )
-            # Generate run_id locally: automations don't pass through the
-            # HTTP handler that normally creates it. Per-turn keying for
-            # BTM / persistence / Redis stream.
-            firing.run_id = str(uuid4())
             firing.admitted = admission_known = False
             turn = astream_ptc_workflow(
                 request=request,
@@ -1561,6 +1562,8 @@ class AutomationExecutor:
 
                     await review_dispute(automation, has_byok=has_byok)
                 return True
+            finally:
+                pending_review.discard(firing.run_id)
             firing.run_id = None
             fresh = await self._wait_for_thread(
                 automation, execution_id, firing.thread_id, deadline

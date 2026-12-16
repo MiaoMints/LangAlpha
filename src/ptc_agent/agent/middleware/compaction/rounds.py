@@ -7,6 +7,10 @@ from hashlib import sha256
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from ptc_agent.agent.middleware.runtime_context import pending_review
+from ptc_agent.agent.middleware.runtime_context.durable import (
+    runtime_update_from_message,
+)
 from ptc_agent.agent.middleware.thinking_binding import checked_thinking_end
 from ptc_agent.agent.transcript import Window
 from ptc_agent.agent.transcript.classify import human_kind, is_run_boundary_message
@@ -130,7 +134,9 @@ def round_view(view, messages, state, target):
         output.append(run[0].model_copy(update={"content": text}))
         for msg in run[1:-1]:
             if isinstance(msg, HumanMessage) and human_kind(msg) == "runtime-context":
-                output.append(msg)
+                update = runtime_update_from_message(msg)
+                if update is None or update.kind != pending_review.KIND:
+                    output.append(msg)
         # The review ledger and its last report carry open issues across days.
         # Earlier reports stay individually addressable without resending them.
         summary = (

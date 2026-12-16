@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import pytest
 from langchain_core.messages import HumanMessage
 
 from ptc_agent.agent.middleware.compaction.rounds import _prompt
+from ptc_agent.agent.middleware.runtime_context import pending_review, turn
 from src.robat_round import SYMBOLS, _table, focus
 from src.robat_round.comparison import VARIANTS, compare
 from src.server.services import robat_entry as entry
@@ -70,9 +72,11 @@ def test_summary_preserves_all_symbols_errors_and_open_risk(monkeypatch, capsys)
         "positions": None,
     }
     monkeypatch.setattr(focus, "collect", lambda mode: snapshot)
-    focus.overview()
+    snapshot_result = focus.overview()
     text = capsys.readouterr().out
     result = json.loads(text.split(" ", 1)[1])
+    assert snapshot_result.get("market") == result["market"]
+    assert focus.overview(emit=False) == result and not capsys.readouterr().out
     assert [row[0] for row in result["market"]["universe"]["rows"]] == list(SYMBOLS)
     assert result["risk"]["halted"] and result["errors"] and result["positions"] is None
     assert "conflict" in text and "bulky" not in text and "bulky" in str(snapshot)
@@ -115,6 +119,7 @@ def test_priority_precedes_panel(monkeypatch, capsys, alert):
 @pytest.mark.asyncio
 async def test_independent_entry_is_scoped_validated_and_falls_back(monkeypatch):
     monkeypatch.setattr(entry, "time_ns", lambda: 1000 * 1_000_000)
+    monkeypatch.setattr(pending_review, "time_ns", entry.time_ns)
     latest = {}
     brief = {
         "status": "ledger_snapshot",
@@ -132,13 +137,18 @@ async def test_independent_entry_is_scoped_validated_and_falls_back(monkeypatch)
         return httpx.Response(200, json=brief)
 
     service = SimpleNamespace(complete=AsyncMock())
-    assert await entry.entry_context({"automation_id": "other"}, has_byok=True) is None
+    assert (
+        await entry.entry_context({"automation_id": "other"}, has_byok=True, run_id="x")
+        is None
+    )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), base_url="http://test/"
     ) as client:
 
         async def run():
-            return await entry._prepare(client, service, {"user_id": "u"})
+            return await entry._prepare(
+                client, service, {"user_id": "u"}, run_id="this-run"
+            )
 
         assert (await run())["status"] == "no_pending"
         latest["priority_exits"] = [{"id": 1}]
@@ -173,8 +183,39 @@ async def test_independent_entry_is_scoped_validated_and_falls_back(monkeypatch)
         service.complete.return_value = (
             "```json\n" + json.dumps({"assessments": opinions}) + "\n```"
         )
-        result = await run()
+        ready = asyncio.Event()
+
+        async def slow(**kwargs):
+            await ready.wait()
+            return service.complete.return_value
+
+        service.complete.side_effect = slow
+        facts = await asyncio.wait_for(run(), 1)
+        assert facts["status"] == "manual_review" and len(facts["review_first"]) == 2
+        assert pending_review.take("this-run") is None
+        ready.set()
+        await asyncio.sleep(0)
+        assert pending_review.take("other-run") is None
+        monkeypatch.setattr(
+            turn, "get_config", lambda: {"configurable": {"run_id": "this-run"}}
+        )
+        for is_subagent in [True, False]:
+            middleware = turn.TurnContextMiddleware(
+                surface_rules="[ROBAT-REVIEWED-MEMORY] entry", is_subagent=is_subagent
+            )
+            await middleware.abefore_agent({})
+            result = await middleware.abefore_model({})
+            if is_subagent:
+                assert result is None
+        message = result["messages"][0]
+        assert "Independent opinion" in message.content
+        result, _ = json.JSONDecoder().raw_decode(
+            message.content[message.content.index('{"status"') :]
+        )
         assert result["status"] == "advisory_only"
+        assert await middleware.abefore_model({}) is None
+        assert not any("view" in row for row in facts["review_first"])
+        service.complete.side_effect = None
         assert [(r["entry_row"], r["view"]) for r in result["review_first"]] == [
             (20, "insufficient"),
             (19, "weak"),
@@ -193,8 +234,21 @@ async def test_independent_entry_is_scoped_validated_and_falls_back(monkeypatch)
         ]:
             service.complete.return_value = json.dumps({"assessments": invalid})
             assert (await run())["status"] == "manual_review"
+            await asyncio.sleep(0)
+            assert pending_review.take("this-run") is None
         service.complete.side_effect = TimeoutError
         assert (await run())["review_first"][0]["pulse_5m"][0]["volume_x20"] == 3.12
+        await asyncio.sleep(0)
+        assert pending_review.take("this-run") is None
+        service.complete.side_effect = slow
+        await run()
+        await asyncio.sleep(0)
+        monkeypatch.setattr(pending_review, "time_ns", lambda: 122_000 * 1_000_000)
+        assert pending_review.take("this-run") is None
+        ready.clear()
+        await run()
+        pending_review.discard("this-run")
+        assert "this-run" not in pending_review._tasks
 
 
 def test_compare_paired_no_future_and_no_ambiguous_labels():
@@ -273,7 +327,10 @@ def test_candidate_reduces_duplicates_and_keeps_cases(monkeypatch, capsys):
         }
 
     monkeypatch.setattr(focus, "_read", read)
-    focus.candidates(("LTCUSDT", "LONG"), ("LTCUSDT", "LONG"))
+    results = focus.candidates(("LTCUSDT", "LONG"), ("LTCUSDT", "LONG"))
     output = capsys.readouterr().out
     assert len(calls) == 1 and "history" not in output
-    assert all(v in output for v in ("abc", "xyz", '"close":41', '"plan_id":"A"'))
+    assert all(v in output for v in ("abc", "xyz", '"close"', "41", '"plan_id"', '"A"'))
+    assert results["LTCUSDT LONG"]["market"]["evidence"]["frames"]["5m"]["close"] == 41
+    assert focus.candidates([("LTCUSDT", "LONG")], emit=False) == results
+    assert not capsys.readouterr().out

@@ -94,8 +94,11 @@ def compact(snapshot):
     return result
 
 
-def overview():
-    _emit("LA-READ/2", compact(collect("entry")))
+def overview(*, emit=True):
+    snapshot = compact(collect("entry"))
+    if emit:
+        _emit("LA-READ/2", snapshot)
+    return snapshot
 
 
 def first():
@@ -126,7 +129,7 @@ def first():
     except Exception as exc:  # noqa: BLE001 - print no raw exceptions
         print("priority reads incomplete, recheck", type(exc).__name__)
         guide("recovery")
-    overview()
+    return overview()
 
 
 def _cases(items, fields):
@@ -190,17 +193,78 @@ def detail(data, symbol):
     }
 
 
-def candidates(*pairs):
-    """One single-symbol request per distinct pair. Errors stay visible per pair."""
-    seen = set()
+def _screen(data):
+    """Bound the printed comparison. The return value retains the full detail."""
+    market = data["market"] or {}
+    evidence = market.get("evidence") or {}
+    frames = []
+    for tf, frame in (evidence.get("frames") or {}).items():
+        vegas = frame.get("vegas") or {}
+        if not isinstance(vegas, dict):
+            vegas = {}
+        frames.append(
+            {
+                "tf": tf,
+                **{
+                    k: frame.get(k)
+                    for k in (
+                        "close_ms",
+                        "close",
+                        "ema20",
+                        "atr14",
+                        "slope",
+                        "signals",
+                        "levels",
+                    )
+                },
+                "vegas": {
+                    k: vegas[k]
+                    for k in ("status", "trend", "stack", "filter_position", "signals")
+                    if k in vegas
+                },
+            }
+        )
+    return {
+        "as_of_ms": data["as_of_ms"],
+        "observed_ms": market.get("observed_ms"),
+        "regime": market.get("regime"),
+        "frames": _table(frames),
+        "setup": evidence.get("setup"),
+        "continuation": evidence.get("continuation"),
+        "active": _cases(data["active"], "plan_id state"),
+        "cases": {
+            key: _project(value, "lot_id mode tf matches entry peak_r realized_r exit")
+            for key, value in data["cases"].items()
+        },
+        "learning": {
+            k: data["learning"][k]
+            for k in ("status", "version", "pinned", "scanned_ms")
+        },
+        "verified_simulations": data["verified_simulations"],
+        "decisions": _project(
+            data["decisions"]["cases"], "decision_id action decided_ms status"
+        ),
+    }
+
+
+def candidates(*pairs, emit=True):
+    """Print a comparison and return full results keyed by 'SYMBOL SIDE'."""
+    if len(pairs) == 1 and (not pairs[0] or isinstance(pairs[0][0], (list, tuple))):
+        pairs = pairs[0]
+    results = {}
     for symbol, side in pairs:
         if symbol not in SYMBOLS or side not in ("LONG", "SHORT"):
             raise ValueError("unknown candidate")
-        if (symbol, side) in seen:
+        key = symbol + " " + side
+        if key in results:
             continue
-        seen.add((symbol, side))
         try:
             data = _read("review_entry_plans", symbol=symbol, side=side)
-            _emit(symbol + " " + side, detail(data, symbol))
+            results[key] = detail(data, symbol)
+            if emit:
+                _emit(key, _screen(results[key]))
         except Exception as exc:  # noqa: BLE001 - preserve remaining candidates
-            print(symbol, side, "recheck", type(exc).__name__)
+            results[key] = {"recheck": type(exc).__name__}
+            if emit:
+                _emit(key, results[key])
+    return results

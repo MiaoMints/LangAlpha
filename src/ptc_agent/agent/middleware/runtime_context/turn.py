@@ -51,7 +51,7 @@ from langgraph.config import get_config
 from langgraph.types import Command
 
 from ptc_agent.agent.limits import REFUSAL_KEY
-from ptc_agent.agent.middleware.runtime_context import clock
+from ptc_agent.agent.middleware.runtime_context import clock, pending_review
 from ptc_agent.agent.middleware.runtime_context.durable import (
     DurableUpdate,
     build_update_message,
@@ -155,6 +155,7 @@ NON_CHANGE_ROW_KINDS = frozenset(
         TIME_UP_ROW_KIND,
         TIME_UP_WITHDRAWN_ROW_KIND,
         MARKET_WATCH_ROW_KIND,
+        pending_review.KIND,
     }
 )
 
@@ -511,7 +512,16 @@ class TurnContextMiddleware(AgentMiddleware):
         # time-up rows against it as every later call does, rather than acting
         # on an ask that ran out with the interrupted run.
         if self._opened:
-            return self._time_up(state)
+            ending = self._time_up(state)
+            if not self._is_subagent and (self._surface_rules or "").startswith("[ROBAT-REVIEWED-MEMORY] "):
+                try:
+                    run_id = (get_config().get("configurable") or {}).get("run_id")
+                except RuntimeError:
+                    return ending
+                update = pending_review.take(str(run_id))
+                if update is not None:
+                    return {"messages": [update, *(ending["messages"] if ending else [])]}
+            return ending
         opened = await self.abefore_agent(state, runtime, resumed=True)
         ending = self._time_up(state)
         if opened is None or ending is None:
