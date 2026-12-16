@@ -403,7 +403,11 @@ def test_refresh_fresh_per_batch_bars_and_handoff(monkeypatch):
     from src.server.services.automation_executor import _round_surface_rules
 
     instruction = "[LA-ROUND/1:entry]\n[ENTRY-FOCUS/1]\n[/LA-ROUND]\ncheck"
-    assert "state_line" in _round_surface_rules(instruction)
+    rules = _round_surface_rules(instruction)
+    assert "state_line" in rules
+    assert "from robat_round.focus import first, overview, guide, candidates" in rules
+    assert "row['market']['evidence']['frames']" in rules
+    assert "tools.robat.list_active_alerts()" in rules
     assert "state_line" not in _round_surface_rules(
         instruction.replace(":entry]", ":patrol]")
     )

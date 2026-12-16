@@ -529,16 +529,17 @@ def _round_surface_rules(instruction: str) -> str | None:
     guard = "[ROBAT-REVIEWED-MEMORY] " if header == "[LA-ROUND/1:entry]" else ""
     if guard and "[ENTRY-FOCUS/1]" in body:
         guard += (
-            "In ExecuteCode import refresh, bars, state_line from robat_round.focus. "
-            "first() prints and returns the priority dict or overview. guide(*names) prints "
-            "and returns text. Use emit=False on guide/overview/candidates for silent access. "
-            "For live rechecks batch only needed sources: refresh('orders','positions','active',"
-            "'risk','accounts','signals') returns a dict; check errors and sampled_ms. "
-            "orders and active are all-page lists, positions['positions'] includes mark_price. "
-            "bars(symbol,'5m',20) returns a list of closed candles. tools.robat has no get_quote. "
-            "Keep required live bid/ask checks separate. Print relevant fields only. "
-            "Use state_line(state_dict) at journal append time for the entire LA_STATE line "
-            "with current Shanghai timestamp. Read only referenced journal lines when needed. "
+            "In each ExecuteCode block: from robat_round.focus import first, overview, "
+            "guide, candidates, refresh, bars, state_line. first() prints and returns priority "
+            "or overview. guide(*names) returns text. Pass emit=False to guide/overview/"
+            "candidates when extracting fields. candidates(*pairs) prints a summary but "
+            "returns full rows keyed by 'SYMBOL SIDE'. Check recheck and missing data, then "
+            "read row['market']['evidence']['frames']. Alerts: tools.robat.list_active_alerts(). "
+            "Batch needed refresh('orders','positions','active','risk','accounts','signals') "
+            "sources. Check errors and sampled_ms. orders/active are lists, positions['positions'] "
+            "includes mark_price. bars(symbol,'5m',20) returns closed rows. Verify live bid/ask "
+            "separately (no get_quote). Print relevant fields once. Read referenced lines only. "
+            "Append state_line(state_dict) for LA_STATE with current Shanghai time. "
         )
     return guard + (
         "This is one run of an existing recurring task. Its specified workflow, "
