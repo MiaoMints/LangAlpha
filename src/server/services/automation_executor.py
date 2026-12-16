@@ -691,6 +691,7 @@ async def _delete_pruned_thread(
 
     await delete_thread_ending_commands(
         thread_id,
+        prune_automation=True,
         before_delete=lambda conn: refuse_attempts_on_thread_delete(
             thread_id, conn=conn
         ),

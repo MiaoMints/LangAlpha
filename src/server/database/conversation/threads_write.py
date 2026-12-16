@@ -554,6 +554,61 @@ async def truncate_thread_from_turn(
         raise
 
 
+async def delete_rotated_thread(thread_id: str, conn) -> None:
+    """Retire an opted-in automation's old thread under the caller's writer fence.
+
+    Checkpoint tables lack conversation foreign keys. Recheck ownership and
+    references before the cascade removes the evidence, then commit together.
+    """
+    async with conn.transaction(), conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT 1 FROM conversation_threads t
+            WHERE t.conversation_thread_id = %s::uuid
+              AND t.current_status IN ('completed', 'error', 'cancelled')
+              AND NOT COALESCE(t.is_shared, false)
+              AND NOT COALESCE(t.is_pinned, false)
+              AND NOT EXISTS (SELECT FROM share_links WHERE
+                  t.conversation_thread_id IN (created_thread_id, bound_thread_id))
+              AND NOT EXISTS (SELECT FROM automations WHERE
+                  conversation_thread_id = t.conversation_thread_id)
+              AND NOT EXISTS (SELECT FROM conversation_responses WHERE
+                  conversation_thread_id = t.conversation_thread_id
+                  AND status = 'in_progress')
+              AND (SELECT count(DISTINCT e.automation_id) = 1 AND bool_and(
+                  COALESCE(a.thread_strategy = 'new'
+                      AND a.metadata->>'prune_previous_threads' = 'true'
+                      AND e.status IN ('completed','failed','skipped','cancelled'), false))
+                  FROM automation_executions e LEFT JOIN automations a USING (automation_id)
+                  WHERE e.conversation_thread_id = t.conversation_thread_id)
+            FOR UPDATE OF t
+            """,
+            (thread_id,),
+        )
+        if not await cur.fetchone():
+            raise RuntimeError("Thread is no longer eligible for automation cleanup")
+        await delete_thread(thread_id, conn=conn)
+        # Skip the entire transaction if a replay surface survived the cascade.
+        await cur.execute(
+            """
+            SELECT 1 FROM (
+                SELECT conversation_thread_id FROM conversation_threads
+                UNION ALL SELECT conversation_thread_id FROM turn_slices
+                UNION ALL SELECT conversation_thread_id FROM task_run_slices
+                UNION ALL SELECT conversation_thread_id FROM thread_transcripts
+                UNION ALL SELECT conversation_thread_id FROM conversation_responses
+            ) retained WHERE conversation_thread_id = %s::uuid LIMIT 1
+            """,
+            (thread_id,),
+        )
+        if await cur.fetchone():
+            raise RuntimeError("Retained conversation history requires its checkpoints")
+        await cur.execute("DELETE FROM checkpoint_writes WHERE thread_id = %s", (thread_id,))
+        await cur.execute("DELETE FROM checkpoint_blobs WHERE thread_id = %s", (thread_id,))
+        await cur.execute("DELETE FROM checkpoints WHERE thread_id = %s", (thread_id,))
+        logger.info("[AUTOMATION_EXEC] Retired %d checkpoints in rotation", cur.rowcount)
+
+
 async def delete_thread(conversation_thread_id: str, conn=None) -> bool:
     """Delete thread (CASCADE to queries, responses).
 

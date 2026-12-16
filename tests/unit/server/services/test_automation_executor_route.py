@@ -363,6 +363,7 @@ async def test_delete_pruned_thread_guards_with_the_refusal_and_never_cancels():
         await _ae_local._delete_pruned_thread("thread-9", _USER, _WS)
 
     assert delete_mock.await_args.args[0] == "thread-9"
+    assert delete_mock.await_args.kwargs["prune_automation"] is True
     before_delete = delete_mock.await_args.kwargs["before_delete"]
     before_delete("CONN")
     refuse.assert_called_once_with("thread-9", conn="CONN")

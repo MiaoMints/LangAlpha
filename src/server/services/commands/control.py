@@ -365,7 +365,10 @@ async def end_workspace_commands(workspace_id: str) -> None:
 
 
 async def delete_thread_ending_commands(
-    thread_id: str, *, before_delete: Optional[Callable[[Any], Awaitable[Any]]] = None
+    thread_id: str,
+    *,
+    before_delete: Optional[Callable[[Any], Awaitable[Any]]] = None,
+    prune_automation: bool = False,
 ) -> None:
     """Delete a thread under its mutation fence, then end its commands' jobs.
 
@@ -393,7 +396,16 @@ async def delete_thread_ending_commands(
                 exc_info=True,
             )
             rows = []
-        await delete_thread(thread_id, conn=mutation.conn)
+        # Only the pinned writer session guarantees a shared database and
+        # excludes checkpoint writers. Separate stores keep their old behavior.
+        if prune_automation and mutation.conn is not None:
+            from src.server.database.conversation.threads_write import (
+                delete_rotated_thread,
+            )
+
+            await delete_rotated_thread(thread_id, mutation.conn)
+        else:
+            await delete_thread(thread_id, conn=mutation.conn)
     if rows:
         task = asyncio.ensure_future(_end_deleted(rows, thread_id))
         _ending.add(task)
