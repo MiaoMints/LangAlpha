@@ -21,6 +21,7 @@ def test_entry_rules_fit_real_chat_request():
         surface_rules=_round_surface_rules(TASK),
     )
     assert "batch(*pairs" in request.surface_rules
+    assert "LA-COMPARE/1" in request.surface_rules
     assert "[ROBAT-REVIEWED-MEMORY]" in request.surface_rules
 
 
@@ -189,6 +190,123 @@ def test_cache_counts_are_a_subset_of_input():
     }
     del calls[1]["cached_tokens"]
     assert usage(calls)["uncached"] is None
+
+
+def test_batch_prints_last_shape_flow_and_direction_without_requery(
+    monkeypatch, capsys
+):
+    reads = []
+
+    def read(name, symbol, side):
+        reads.append((name, symbol, side))
+        frame = {
+            "bars": [
+                {"kind": "early"},
+                {"kind": "doji", "upper": 0.3, "close_location": 0.7},
+            ],
+            "flow": {"delta": -3, "divergence": "bearish", "absorption": "passive_buy"},
+            "vegas": {"status": "ready", "signals": ["retest_up"]},
+            "close_ms": 100,
+        }
+        market = {
+            "observed_ms": 120,
+            "regime": "range",
+            "signals_15m": {"phase": "conflict"},
+            "evidence": {"frames": {"15m": frame, "4h": {"close_ms": 90}}},
+        }
+        return {
+            "as_of_ms": 130,
+            "market": {symbol: market},
+            "active": [{"plan_id": side, "state": "waiting"}],
+            "learning": {},
+            "cases": {"wins": [], "losses": []},
+        }
+
+    monkeypatch.setattr(focus, "_read", read)
+    monkeypatch.setattr(focus, "_deep", lambda symbols: "panel " + ",".join(symbols))
+    pairs = [("BNBUSDT", side) for side in ("LONG", "SHORT")]
+    results = focus.batch(*pairs)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("LA-COMPARE/1 ")
+    assert lines[1] == "panel BNBUSDT" and len(reads) == 2
+    comparison = json.loads(lines[0].split(" ", 1)[1])
+    frames = comparison["frames"]
+    rows = [dict(zip(frames["columns"], row, strict=True)) for row in frames["rows"]]
+    assert [(row["pair"], row["tf"]) for row in rows] == [
+        ("BNBUSDT " + side, tf) for _, side in pairs for tf in ("15m", "4h")
+    ]
+    assert rows[0]["kind"] == "doji" and rows[0]["upper"] == 0.3
+    assert rows[0]["delta"] == -3 and rows[0]["divergence"] == "bearish"
+    assert rows[0]["absorption"] == "passive_buy" and rows[1]["delta"] is None
+    assert rows[0]["vegas_signals"] == ["retest_up"]
+    assert "conflict" in lines[0] and "early" not in lines[0]
+    assert "early" in str(results["candidates"]) and not results["errors"]
+
+
+@pytest.mark.asyncio
+async def test_fresh_orders_retain_changed_absent_and_new_rows(
+    middleware, monkeypatch, capsys
+):
+    orders = [
+        {
+            "order_key": str(i),
+            "account_key": "primary",
+            "trader_id": "t",
+            "symbol": "BNBUSDT",
+            "status": "NEW",
+            "executed_qty": 0,
+            "price": 30,
+            "quantity": 2,
+            "client_order_id": "private-id",
+        }
+        for i in range(25)
+    ]
+    monkeypatch.setattr(focus, "_all_pages", lambda name: orders)
+    from src.robat_round import _table
+
+    snapshot = {
+        "orders": _table(orders),
+        "sampled_ms": {"orders": 1},
+        "finished_ms": 2,
+        "market": {},
+        "errors": {},
+    }
+    monkeypatch.setattr(focus, "collect", lambda mode: snapshot)
+    focus.overview()
+    before = capsys.readouterr().out
+    orders.pop(0)
+    orders[0].update(executed_qty=1, status="PARTIALLY_FILLED")
+    orders.append(dict(orders[-1], order_key="25"))
+    orders.reverse()
+    calls = [HumanMessage(TASK)]
+    fresh = focus.refresh("orders", emit=True)
+    after = capsys.readouterr().out
+    assert fresh["orders"][0]["client_order_id"] == "private-id"
+    for key, text in (("old", before), ("new", after), ("again", after)):
+        tc = {
+            "name": "ExecuteCode",
+            "id": key,
+            "args": {"code": "import robat_round.focus"},
+        }
+        calls.extend(
+            [
+                AIMessage("", tool_calls=[tc]),
+                ToolMessage("SUCCESS\n" + text, tool_call_id=key),
+            ]
+        )
+    result = await middleware.view(calls, {})
+    for msg in (result[-1], result[-3]):
+        payload = json.loads(msg.content.split("LA-LIVE/1 ")[1])
+        delta = payload["orders"]
+        assert payload["sampled_ms"] == fresh["sampled_ms"]
+        assert "call old" in delta["compared_to"] and delta["current_count"] == 25
+        assert (
+            delta["absent_order_keys"] == ["0"]
+            and len(delta["unchanged_order_keys"]) == 23
+        )
+        assert [r[0] for r in delta["new_or_changed"]["rows"]] == ["25", "1"]
+        assert "PARTIALLY_FILLED" in msg.content and len(msg.content) < len(after)
+    assert "unchanged_order_keys" not in calls[-1].content
 
 
 def test_plan_refresh_is_batched_and_keeps_list_contract(monkeypatch, capsys):

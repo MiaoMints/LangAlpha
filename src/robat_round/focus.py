@@ -70,6 +70,16 @@ def _project(table, fields):
     }
 
 
+def _order_table(table):
+    """Keep the same order identity, execution and timing columns on each read."""
+    return _project(
+        table,
+        "symbol side trader_id account_key lot_id order_key role status price stop_price "
+        "quantity executed_qty avg_price order_type created_at updated_at first_fill_at last_fill_at "
+        "reduce_only close_position position_side time_in_force fill_completeness",
+    )
+
+
 def _plan_tables(data):
     plans = dict(data)
     for key in ("active", "recent"):
@@ -96,11 +106,7 @@ def compact(snapshot):
         )
     result["market"] = market
     if result.get("orders"):
-        result["orders"] = _project(
-            result["orders"],
-            "symbol side trader_id account_key lot_id order_key role status price stop_price "
-            "quantity executed_qty avg_price order_type created_at updated_at first_fill_at last_fill_at",
-        )
+        result["orders"] = _order_table(result["orders"])
     if result.get("plans"):
         result["plans"] = _plan_tables(result["plans"])
     if result.get("history"):
@@ -193,18 +199,19 @@ def refresh(*sources, emit=False):
     if emit:
         display = dict(result)
         display["return_types"] = (
-            "orders/active: lists of dicts; positions.positions: list"
+            "orders/active: full lists of dicts incl IDs; positions.positions: list"
         )
         if display.get("plans"):
             display["plans"] = _plan_tables(display["plans"])
-        for name in ("orders", "active"):
-            if display.get(name):
-                display[name] = _table(
-                    [
-                        {k: v for k, v in row.items() if k != "raw_order_json"}
-                        for row in display[name]
-                    ]
-                )
+        if display.get("orders"):
+            display["orders"] = _order_table(_table(display["orders"]))
+        if display.get("active"):
+            display["active"] = _table(
+                [
+                    {k: v for k, v in row.items() if k != "raw_order_json"}
+                    for row in display["active"]
+                ]
+            )
         _emit("LA-LIVE/1", display)
     return result
 
@@ -332,6 +339,9 @@ def _screen(data):
         vegas = frame.get("vegas") or {}
         if not isinstance(vegas, dict):
             vegas = {}
+        bars = frame.get("bars") or []
+        last = bars[-1] if bars else {}
+        flow = frame.get("flow") or {}
         frames.append(
             {
                 "tf": tf,
@@ -347,10 +357,25 @@ def _screen(data):
                         "levels",
                     )
                 },
-                "vegas": {
-                    k: vegas[k]
+                **{
+                    "vegas_" + k: vegas.get(k)
                     for k in ("status", "trend", "stack", "filter_position", "signals")
-                    if k in vegas
+                },
+                **{
+                    k: last.get(k)
+                    for k in (
+                        "kind",
+                        "body",
+                        "close_location",
+                        "upper",
+                        "lower",
+                        "inside",
+                        "outside",
+                    )
+                },
+                **{
+                    k: flow.get(k)
+                    for k in ("delta", "delta_z", "cvd20", "divergence", "absorption")
                 },
             }
         )
@@ -358,6 +383,7 @@ def _screen(data):
         "as_of_ms": data["as_of_ms"],
         "observed_ms": market.get("observed_ms"),
         "regime": market.get("regime"),
+        "signals_15m": market.get("signals_15m"),
         "frames": _table(frames),
         "setup": evidence.get("setup"),
         "continuation": evidence.get("continuation"),
@@ -377,11 +403,33 @@ def _screen(data):
     }
 
 
-def candidates(*pairs, emit=True):
+def _comparison(screens):
+    """Share headers within a batch. Keep evidence tied to the exact pair."""
+    frames = []
+    summaries = []
+    for pair, screen in screens.items():
+        table = screen["frames"]
+        if table:
+            for row in table["rows"]:
+                frames.append(
+                    {"pair": pair, **dict(zip(table["columns"], row, strict=True))}
+                )
+        summaries.append(
+            {
+                "pair": pair,
+                "frame_count": len(table["rows"]) if table else 0,
+                **{k: v for k, v in screen.items() if k != "frames"},
+            }
+        )
+    return {"candidates": _table(summaries), "frames": _table(frames)}
+
+
+def candidates(*pairs, emit=True, grouped=False):
     """Print a comparison and return full results keyed by 'SYMBOL SIDE'."""
     if len(pairs) == 1 and (not pairs[0] or isinstance(pairs[0][0], (list, tuple))):
         pairs = pairs[0]
     results = {}
+    screens = {}
     for symbol, side in pairs:
         if symbol not in SYMBOLS or side not in ("LONG", "SHORT"):
             raise ValueError("unknown candidate")
@@ -392,11 +440,18 @@ def candidates(*pairs, emit=True):
             data = _read("review_entry_plans", symbol=symbol, side=side)
             results[key] = detail(data, symbol)
             if emit:
-                _emit(key, _screen(results[key]))
+                screen = _screen(results[key])
+                if grouped:
+                    json.dumps(screen, allow_nan=False)
+                    screens[key] = screen
+                else:
+                    _emit(key, screen)
         except Exception as exc:  # noqa: BLE001 - preserve remaining candidates
             results[key] = {"recheck": type(exc).__name__}
             if emit:
                 _emit(key, results[key])
+    if screens:
+        _emit("LA-COMPARE/1", _comparison(screens))
     return results
 
 
@@ -425,7 +480,7 @@ def batch(*pairs, sources=(), deep=True, emit=True):
     result = {"started_ms": _now(), "errors": {}}
     with ThreadPoolExecutor(max_workers=1) as pool:
         panel = pool.submit(_deep, symbols) if deep else None
-        result["candidates"] = candidates(*pairs, emit=emit)
+        result["candidates"] = candidates(*pairs, emit=emit, grouped=True)
         for key, row in result["candidates"].items():
             if "recheck" in row:
                 result["errors"][key] = row["recheck"]
@@ -446,4 +501,11 @@ def batch(*pairs, sources=(), deep=True, emit=True):
         result["live"] = refresh(*sources, emit=emit)
         result["errors"].update(result["live"]["errors"])
     result["finished_ms"] = _now()
+    if emit and any("recheck" not in row for row in result["candidates"].values()):
+        print(
+            "LA-COMPARE/1 frames include bars[-1] shape and flow. "
+            "For missing fields only: import json; from robat_round.focus import candidates; "
+            "rows=candidates(*missing_pairs,emit=False). "
+            "Use refresh for live checks. Reuse fresh detail."
+        )
     return result

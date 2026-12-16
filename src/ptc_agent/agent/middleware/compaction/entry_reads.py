@@ -53,6 +53,51 @@ def _journal_tail(command, text):
     )
 
 
+def _order_changes(table, seen, location):
+    """Compare against a visible full snapshot, never against a previous delta."""
+    if not isinstance(table, dict) or set(table) != {"columns", "rows"}:
+        return None
+    columns, rows = table["columns"], table["rows"]
+    required = {
+        "order_key",
+        "account_key",
+        "symbol",
+        "trader_id",
+        "status",
+        "executed_qty",
+    }
+    if not required.issubset(columns) or len(set(columns)) != len(columns):
+        return None
+    index = columns.index("order_key")
+    current = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(columns):
+            return None
+        key = row[index]
+        if not isinstance(key, str) or not key or key in current:
+            return None
+        current[key] = json.dumps(row, ensure_ascii=False, allow_nan=False)
+    identity = ("full-orders", tuple(columns))
+    if identity not in seen:
+        seen[identity] = (location, current)
+        return None
+    source, previous = seen[identity]
+    same = [k for k, value in current.items() if previous.get(k) == value]
+    if not same:
+        return None
+    unchanged = set(same)
+    return {
+        "compared_to": source,
+        "current_count": len(rows),
+        "unchanged_order_keys": same,
+        "absent_order_keys": [k for k in previous if k not in current],
+        "new_or_changed": {
+            "columns": columns,
+            "rows": [row for row in rows if row[index] not in unchanged],
+        },
+    }
+
+
 def _project_line(line, seen, location):
     """Refer only to exact, visible earlier values. Never infer freshness."""
     if line.startswith(("LA-LIVE/1 ", "LA-READ/2 ", "LA-READ/1 ")):
@@ -86,8 +131,14 @@ def _project_line(line, seen, location):
         if identity in seen:
             data[key] = {"identical_to": seen[identity]}
             changed = True
-        else:
-            seen[identity] = location
+            continue
+        if key == "orders":
+            delta = _order_changes(data[key], seen, location)
+            if delta and len(json.dumps(delta, ensure_ascii=False)) < len(value):
+                data[key] = delta
+                changed = True
+                continue
+        seen[identity] = location
     if not changed:
         return line
     return prefix + " " + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
