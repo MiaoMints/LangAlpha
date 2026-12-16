@@ -4,10 +4,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict
+
+from src.llms.content_utils import extract_json_from_content
 
 logger = logging.getLogger(__name__)
 ENTRY_JOB = "8e67b587-5a32-4bcf-bdef-8f722defd7f2"
@@ -46,12 +49,19 @@ async def _review(client, service, automation):
         ),
         user_prompt=json.dumps(case["evidence"], ensure_ascii=False),
     )
-    opinion = Opinion.model_validate_json(result)
+    # The one-shot API prefers LangChain content blocks, even for plain JSON.
+    text = extract_json_from_content(result).strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", text, re.IGNORECASE | re.DOTALL)
+    opinion = Opinion.model_validate_json(fence.group(1) if fence else text)
     saved = await client.post(
         "finish", json={"lease": case["lease"], **opinion.model_dump()}
     )
     saved.raise_for_status()
-    logger.info("robat_review.completed verdict=%s", opinion.verdict)
+    logger.info(
+        "robat_review.completed verdict=%s format=%s",
+        opinion.verdict,
+        type(result).__name__,
+    )
 
 
 async def review_dispute(automation, *, has_byok):

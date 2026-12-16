@@ -77,6 +77,39 @@ async def test_auditor_only_accepts_a_closed_vocabulary():
 
 
 @pytest.mark.asyncio
+async def test_review_accepts_only_the_final_text_from_model_blocks():
+    from langchain_core.messages import AIMessage
+
+    from src.llms.content_utils import get_message_content
+
+    receipts = []
+
+    def respond(request):
+        if request.url.path.endswith("/claim"):
+            return httpx.Response(200, json={"lease": "test", "evidence": {"side": "SHORT"}})
+        receipts.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    reasoning = {"type": "reasoning", "reasoning": '{"verdict":"consistent","basis":"risk"}'}
+    text = '{"verdict":"contradiction","basis":"execution"}'
+    service = SimpleNamespace(complete=AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://test/"
+    ) as client:
+        for invalid in ([reasoning], text + text, text + " close", None):
+            service.complete.return_value = invalid
+            with pytest.raises(ValidationError):
+                await _review(client, service, {"user_id": "test"})
+        assert not receipts
+        for answer in (text, f"```json\n{text}\n```"):
+            message = AIMessage(content=[reasoning, {"type": "text", "text": answer}])
+            service.complete.return_value = get_message_content(message)
+            assert isinstance(service.complete.return_value, list)
+            await _review(client, service, {"user_id": "test"})
+        assert receipts == [{"lease": "test", **json.loads(text)}] * 2
+
+
+@pytest.mark.asyncio
 async def test_review_can_finish_after_25_seconds_within_its_lease(monkeypatch):
     from contextlib import asynccontextmanager
 
