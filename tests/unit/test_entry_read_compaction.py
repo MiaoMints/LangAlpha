@@ -12,6 +12,18 @@ from src.robat_round import SHANGHAI, focus
 TASK = "[LA-ROUND/1:entry]\n[ENTRY-FOCUS/1]\n[/LA-ROUND]\ncheck"
 
 
+def test_entry_rules_fit_real_chat_request():
+    from src.server.models.chat import ChatMessage, ChatRequest
+    from src.server.services.automation_executor import _round_surface_rules
+
+    request = ChatRequest(
+        messages=[ChatMessage(role="user", content=TASK)],
+        surface_rules=_round_surface_rules(TASK),
+    )
+    assert "batch(*pairs" in request.surface_rules
+    assert "[ROBAT-REVIEWED-MEMORY]" in request.surface_rules
+
+
 @pytest.fixture
 def middleware(monkeypatch):
     instance = CompactionMiddleware(None, token_threshold=100_000, keep_tokens=5000)
