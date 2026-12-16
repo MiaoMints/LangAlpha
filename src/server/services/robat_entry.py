@@ -154,6 +154,7 @@ async def _assess(service, automation, evidence):
         is_byok=True,
         reasoning_effort="none",
         return_token_usage=True,
+        prefer_nonthinking_chat=True,
         system_prompt=(
             "Evaluate each hypothetical entry from flat at its limit now. No trade authority. "
             "Single pass. Choose the strongest evidence per index. Use supplied ratios directly. "

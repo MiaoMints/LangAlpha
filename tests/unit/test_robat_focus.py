@@ -229,7 +229,7 @@ async def test_independent_entry_is_scoped_validated_and_falls_back(monkeypatch)
         ]
         service.complete.assert_awaited_once()
         args = service.complete.call_args.kwargs
-        assert args["return_token_usage"]
+        assert args["return_token_usage"] and args["prefer_nonthinking_chat"]
         packet = json.loads(args["user_prompt"])
         assert packet["structure"]["rows"][0][:2] == [0, "5m"]
         assert [bar[0] for bar in packet["pulse_5m"]["rows"]] == [0, 1]
@@ -462,3 +462,53 @@ def test_refresh_fresh_per_batch_bars_and_handoff(monkeypatch):
     assert _memory(path.parent, day)["previous_only"]["state"]["at"] != state["at"]
     with pytest.raises(ValueError):
         focus.state_line({"plans": []})
+
+
+@pytest.mark.asyncio
+async def test_independent_transport_is_scoped_to_opted_in_gateway(monkeypatch):
+    from langchain_openai import ChatOpenAI
+
+    from ptc_agent.config.agent import CredentialSource
+    from src.server.services.llm import service
+
+    original = ChatOpenAI(
+        model="auto-deepseek-v4-1-flash",
+        api_key="test",
+        output_version="responses/v1",
+        use_responses_api=True,
+    )
+    config = SimpleNamespace(
+        llm_client=original,
+        llm=SimpleNamespace(name="flash"),
+        credential_source=CredentialSource.BYOK,
+    )
+    monkeypatch.setattr(service, "resolve_llm_config", AsyncMock(return_value=config))
+    call = AsyncMock(return_value="ok")
+    monkeypatch.setattr(service, "make_api_call", call)
+    client = service.LLMService(agent_config=config)
+    options = {
+        "user_id": "u",
+        "slot": "primary",
+        "user_prompt": "test",
+        "reasoning_effort": "none",
+    }
+    await client.complete(**options, prefer_nonthinking_chat=True)
+    review = call.call_args.args[0]
+    payload = review._get_request_payload("test")
+    assert "messages" in payload and payload["extra_body"]["thinking"] == {
+        "type": "disabled"
+    }
+    assert review.root_async_client is original.root_async_client
+    assert "input" in original._get_request_payload("test") and not original.extra_body
+    await client.complete(**options)
+    assert call.call_args.args[0] is original
+    for update in (
+        {"model_name": "other"},
+        {"extra_body": {"thinking": {"type": "enabled"}}},
+        {"use_previous_response_id": True},
+    ):
+        other = original.model_copy(update=update)
+        assert service._nonthinking_chat(other) is other
+    config.credential_source = CredentialSource.PLATFORM
+    await client.complete(**options, prefer_nonthinking_chat=True)
+    assert call.call_args.args[0] is original

@@ -64,6 +64,7 @@ class LLMService:
         reasoning_effort: str | None = None,
         disable_tracing: bool = True,
         return_token_usage: bool = False,
+        prefer_nonthinking_chat: bool = False,
     ) -> Any:
         """Run a single-shot LLM call.
 
@@ -96,6 +97,12 @@ class LLMService:
                 # No BYOK / OAuth configured and no reasoning override — fall
                 # back to a platform-keyed client on the resolved model name.
                 llm = create_llm(effective_model, reasoning_effort=reasoning_effort)
+            elif (
+                prefer_nonthinking_chat
+                and reasoning_effort == "none"
+                and resolved_config.credential_source == CredentialSource.BYOK
+            ):
+                llm = _nonthinking_chat(llm)
             if resolved_config.credential_source not in (
                 CredentialSource.OAUTH,
                 CredentialSource.BYOK,
@@ -118,3 +125,30 @@ class LLMService:
             return_token_usage=return_token_usage,
             disable_tracing=disable_tracing,
         )
+
+
+def _nonthinking_chat(llm: Any) -> Any:
+    """The Flash gateway honors thinking.disabled only on its Chat wire.
+
+    Scope the override to the tested alias and plain SDK client. The copy keeps
+    the resolved transport, provider and billing metadata local to this call.
+    """
+    from langchain_openai import ChatOpenAI
+
+    if (
+        type(llm) is not ChatOpenAI
+        or llm.model_name != "auto-deepseek-v4-1-flash"
+        or not llm.use_responses_api
+        or llm.use_previous_response_id
+        or llm.reasoning is not None
+        or llm.reasoning_effort is not None
+        or llm.extra_body
+    ):
+        return llm
+    return llm.model_copy(
+        update={
+            "use_responses_api": False,
+            "output_version": "v0",
+            "extra_body": {"thinking": {"type": "disabled"}},
+        }
+    )
