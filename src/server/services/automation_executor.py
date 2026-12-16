@@ -1455,12 +1455,25 @@ class AutomationExecutor:
         # entrypoints into services/runs/ with handlers as thin adapters.
         from src.server.handlers.chat import astream_ptc_workflow
 
+        entry_attempted = False
         while True:
             automation = firing.automation
             user_id = automation["user_id"]
             recorded_as = carried_recorded_as(automation)
             instruction = automation["instruction"]
             additional_context = automation.get("additional_context")
+            if instruction.startswith("[LA-ROUND/1:entry]\n") and "[ENTRY-FOCUS/1]" in instruction:
+                from src.server.services.robat_entry import entry_context
+
+                # A lost admission race can outlive the snapshot. Never replay it.
+                if not entry_attempted:
+                    entry_attempted = True
+                    focus = await entry_context(automation, has_byok=has_byok)
+                    if focus:
+                        additional_context = [
+                            *(additional_context or []),
+                            {"type": "directive", "content": focus},
+                        ]
             run_metadata = {
                 "automation_execution_id": execution_id,
                 "automation_id": str(automation["automation_id"]),

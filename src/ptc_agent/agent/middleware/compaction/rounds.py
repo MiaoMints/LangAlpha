@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from hashlib import sha256
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -17,13 +18,37 @@ HEADERS = {"[LA-ROUND/1:entry]", "[LA-ROUND/1:review]"}
 
 def _prompt(message):
     content = message.content
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list) and len(content) == 1:
-        block = content[0]
-        if isinstance(block, dict) and block.get("type") == "text":
-            return block.get("text", "")
-    return ""
+    if isinstance(content, list):
+        if not all(
+            isinstance(b, dict)
+            and b.get("type") == "text"
+            and isinstance(b.get("text"), str)
+            for b in content
+        ):
+            return ""
+        if len(content) == 1:
+            content = content[0]["text"]
+        elif len(content) == 2 and content[1]["text"].startswith(
+            "\n\n<system-reminder>\nENTRY-FOCUS/1 "
+        ):
+            content = content[0]["text"] + content[1]["text"]
+        else:
+            return ""
+    if not isinstance(content, str):
+        return ""
+    # Strip only a standalone, single-line market snapshot for version matching.
+    # Keep the current user message intact and never drop other directives.
+    if content.startswith("[LA-ROUND/1:entry]\n") and "[ENTRY-FOCUS/1]" in content:
+        base, _, suffix = content.partition("\n\n<system-reminder>\nENTRY-FOCUS/1 ")
+        payload = suffix.removesuffix("\n</system-reminder>")
+        if suffix != payload and "\n" not in payload:
+            try:
+                value = json.loads(payload)
+            except ValueError:
+                return content
+            if isinstance(value, dict) and "status" in value:
+                return base
+    return content
 
 
 def _finished(run):
