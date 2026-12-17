@@ -143,6 +143,46 @@ def _pack_table(table, nested=()):
     return result if len(json.dumps(result)) < len(json.dumps(table)) else table
 
 
+def _share_headers(tables):
+    """Keep every value and empty list; share only identical nonempty schemas."""
+    if not all(_valid_table(t) and t["rows"] for t in tables):
+        return None
+    columns = tables[0]["columns"]
+    if any(t["columns"] != columns for t in tables):
+        return None
+    return columns
+
+
+def _case_tables(table):
+    """Keep cases attached to their pair, with one header per type of evidence."""
+    names = table["columns"]
+    rows = table["rows"]
+    shared = {}
+    for field in ("decisions", "cases"):
+        if field not in names:
+            continue
+        index = names.index(field)
+        values = [row[index] for row in rows]
+        if field == "cases":
+            if not all(
+                isinstance(v, dict) and set(v) == {"wins", "losses"} for v in values
+            ):
+                continue
+            values = [group for v in values for group in v.values()]
+        tables = [v for v in values if v != []]
+        if len(tables) < 2 or not (columns := _share_headers(tables)):
+            continue
+        shared[field] = columns
+        for row in rows:
+            if field == "cases":
+                row[index] = {
+                    group: v["rows"] if v else [] for group, v in row[index].items()
+                }
+            else:
+                row[index] = row[index]["rows"] if row[index] else []
+    return shared
+
+
 def _comparison_view(payload, seen, location):
     """A repeated pair may share an exact closed frame, never its live review."""
     data = json.loads(payload)
@@ -180,7 +220,10 @@ def _comparison_view(payload, seen, location):
             "rows": repeated,
         }
     data["frames"] = _pack_table({"columns": names, "rows": current})
+    shared = _case_tables(data["candidates"])
     data["candidates"] = _pack_table(data["candidates"], ("signals_15m",))
+    if shared:
+        data["candidates"]["shared_columns"] = shared
     result = json.dumps(
         data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     )
@@ -194,6 +237,25 @@ def _project_line(line, seen, location):
     if line.startswith(("LA-LIVE/1 ", "LA-READ/2 ", "LA-READ/1 ")):
         prefix, _, payload = line.partition(" ")
         fields = ("market", "history", "closed", "orders", "active", "accounts")
+    elif line.startswith("LA-EXTRA/1 {"):
+        data = json.loads(line.split(" ", 1)[1])
+        bars = data.get("bars")
+        if (
+            not isinstance(bars, dict)
+            or set(bars) != {"5m", "15m"}
+            or "last3_columns" in data
+        ):
+            return line
+        tables = [frame["last3"] for frame in bars.values()]
+        if not (columns := _share_headers(tables)):
+            return line
+        data["last3_columns"] = columns
+        for frame in bars.values():
+            frame["last3"] = frame["last3"]["rows"]
+        reduced = "LA-EXTRA/1 " + json.dumps(
+            data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
+        return reduced if len(reduced) < len(line) else line
     elif (match := _CANDIDATE.match(line)) and match[1] in SYMBOLS:
         prefix = match[0].rstrip()
         payload = line[match.end() :]
@@ -260,7 +322,7 @@ def complete_read(code, text):
         or not text.startswith("SUCCESS\n")
         or "robat_round" not in code
         or re.search(
-            r"\b(?:submit_signal|manage_position|cancel_pending_entry|record_decision|save_entry_plan)\b",
+            r"\b(?:submit_signal|manage_position|cancel_pending_entry|record_decision|save_entry_plan|append_round)\b",
             code,
         )
         or any(

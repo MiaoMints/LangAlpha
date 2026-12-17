@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import (
@@ -142,6 +144,81 @@ def state_line(state):
     )
 
 
+def append_round(started_ms, lines, state, *, managed=False):
+    """Append once per overview, then verify the exact bytes under the same lock."""
+    import fcntl
+
+    if type(started_ms) is not int or not 0 < started_ms <= _now():
+        raise ValueError("use overview started_ms")
+    if type(managed) is not bool or not isinstance(lines, (list, tuple)):
+        raise ValueError("expected lines and a management flag")
+    if not 0 < len(lines) < (40 if managed else 15):
+        raise ValueError("journal limit includes LA_STATE")
+    for line in lines:
+        if (
+            not isinstance(line, str)
+            or not line.strip()
+            or line.splitlines() != [line]
+            or line.lstrip().startswith("LA_STATE")
+        ):
+            raise ValueError("expected one analysis line per item")
+    if not isinstance(state, dict):
+        raise TypeError("expected handoff dict")
+    record = state_line({**state, "started_ms": started_ms})
+    if len(record.splitlines()) != 1:
+        raise ValueError("invalid state line")
+    saved = json.loads(record[9:])
+    day = datetime.fromisoformat(saved["at"]).date()
+    path = Path("auto_entry") / f"{day}.md"
+    if path.parent.is_symlink():
+        raise ValueError("unexpected journal directory")
+    # Midnight retries must not create a second handoff under a new date.
+    if datetime.fromtimestamp(started_ms / 1000, SHANGHAI).date() != day:
+        previous_day = datetime.fromtimestamp(started_ms / 1000, SHANGHAI).date()
+        old = path.with_name(f"{previous_day}.md")
+        if old.is_symlink() or (
+            old.is_file()
+            and f'"started_ms":{started_ms}' in old.read_text(encoding="utf-8")
+        ):
+            raise ValueError("inspect previous journal before retry")
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a+b") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        file.seek(0)
+        raw = file.read()
+        prior = raw.decode().splitlines()
+        for index in range(len(prior) - 1, -1, -1):
+            if not prior[index].startswith("LA_STATE "):
+                continue
+            if f'"started_ms":{started_ms}' not in prior[index]:
+                continue
+            previous = json.loads(prior[index][9:])
+            if previous.get("started_ms") == started_ms:
+                expected = json.dumps({**saved, "at": previous["at"]}, sort_keys=True)
+                if json.dumps(previous, sort_keys=True) != expected or prior[
+                    index - len(lines) : index
+                ] != list(lines):
+                    raise ValueError("journal conflict, inspect original")
+                return {
+                    "status": "already_saved",
+                    "line": index + 1,
+                    "at": previous["at"],
+                }
+        prefix = b"\n" if raw and not raw.endswith(b"\n") else b""
+        block = prefix + ("\n".join([*lines, record]) + "\n").encode()
+        file.write(block)
+        file.flush()
+        os.fsync(file.fileno())
+        file.seek(len(raw))
+        if file.read() != block:
+            raise OSError("journal changed, inspect before retry")
+    return {
+        "status": "verified",
+        "line": len(prior) + len(lines) + 1,
+        "at": saved["at"],
+    }
+
+
 def bars(symbol, interval, limit=20):
     """Return the actual closed rows, not the paged envelope or a live quote."""
     if symbol not in SYMBOLS or not 3 <= limit <= 300:
@@ -182,6 +259,7 @@ def refresh(*sources, emit=False):
         "orders": lambda: _all_pages("list_open_orders"),
         "active": lambda: _all_pages("list_active_positions"),
         "risk": lambda: _read("get_risk_view"),
+        "alerts": lambda: _read("list_active_alerts"),
         "accounts": lambda: _read("list_accounts"),
         "signals": lambda: _read("get_opportunity_signals"),
         "plans": lambda: _plans(_read("review_entry_plans")),
@@ -200,7 +278,7 @@ def refresh(*sources, emit=False):
     if emit:
         display = dict(result)
         display["return_types"] = (
-            "orders/active: full lists of dicts incl IDs; positions.positions: list"
+            "orders/active: all pages, list of dicts incl IDs. Filter locally; list_open_orders has no trader_id. positions.positions: list"
         )
         if display.get("plans"):
             display["plans"] = _plan_tables(display["plans"])
@@ -259,8 +337,8 @@ def first():
             guide("pending")
             print(
                 "Use from robat_round.focus import batch, journal; "
-                "batch(*pairs, sources=('orders','positions','risk')) includes "
-                "round_snapshot --detail, candidates and fresh reads. "
+                "batch(*pairs, sources=('orders','positions','risk','alerts')) includes "
+                "round_snapshot --detail, candidates, entry checks and fresh reads. "
                 "journal() returns historical checks. Prioritize urgent protection."
             )
             return result
@@ -318,6 +396,9 @@ def detail(data, symbol):
                 "pending_review",
             )
         },
+        "fee_per_side": learning["mechanics"].get("fee_per_side")
+        if isinstance(learning.get("mechanics"), dict)
+        else None,
         "verified_simulations": (learning.get("quality") or {}).get(
             "verified_simulations"
         ),
@@ -561,6 +642,106 @@ def _deep(symbols):
     return process.stdout
 
 
+def _entry_match(order, pending):
+    """Match a single open entry across two observations. No inference of a fill."""
+    created = datetime.fromisoformat(order["created_at"])
+    if created.tzinfo is None:
+        raise ValueError("missing order time zone")
+    return (
+        order["symbol"] == pending["symbol"]
+        and order["side"] == pending["side"]
+        and int(created.timestamp() * 1000) == pending["created_ms"]
+        and Decimal(str(order["price"])) == Decimal(str(pending["limit"]))
+    )
+
+
+def _pending_checks(candidates, orders):
+    """Join candidate ledger rows to the fresh open-order page, including differences."""
+    from .mechanics import check_order
+
+    checks = []
+    for pair, candidate in candidates.items():
+        live = [
+            order
+            for order in orders
+            if order["account_key"] == "primary"
+            and str(order["trader_id"]).lower() == "langalpha"
+            and order["role"].lower() == "entry"
+            and order["symbol"] + " " + order["side"] == pair
+        ]
+        snapshot = candidate.get("learning", {}).get("pending_review") or {}
+        if snapshot.get("status") != "ledger_snapshot":
+            checks.append({"pair": pair, "check": "missing_snapshot"})
+            continue
+        pending = snapshot["orders"]
+        if not isinstance(pending, list):
+            raise TypeError("missing ledger rows")
+        for row in pending:
+            item = {
+                "pair": pair,
+                "entry_row": row["entry_row"],
+                "as_of_ms": candidate["as_of_ms"],
+                "check": "recheck_identity",
+            }
+            checks.append(item)
+            matches = [order for order in live if _entry_match(order, row)]
+            if (
+                len(matches) != 1
+                or sum(_entry_match(matches[0], r) for r in pending) != 1
+            ):
+                continue
+            order = matches[0]
+            item["order_key"] = order["order_key"]
+            item.update(
+                limit=row["limit"],
+                initial_stop=row.get("initial_stop"),
+                first_target=row.get("first_target"),
+            )
+            qty = Decimal(str(order["executed_qty"]))
+            if (
+                not qty.is_finite()
+                or qty < 0
+                or qty != Decimal(str(row["executed_qty"]))
+                or order["status"] != row["status"]
+            ):
+                item["check"] = "recheck_status_or_fill"
+                continue
+            if qty or order["status"] != "NEW":
+                item["check"] = "recheck_fill_and_protection"
+                continue
+            if (
+                order.get("order_type") != "LIMIT"
+                or not order["order_key"]
+                or not row["entry_row"]
+            ):
+                continue
+            item["check"] = "same_fields"
+            try:
+                metrics = check_order(
+                    row["side"],
+                    "LIMIT",
+                    entry=row["limit"],
+                    stop=row["initial_stop"],
+                    target=row["first_target"],
+                    budget=1,
+                    fee=candidate["fee_per_side"],
+                )
+                item["stop_pct"] = round(float(metrics["risk_fraction"]) * 100, 6)
+                item["net_r_to_first_est"] = round(float(metrics["net_r_estimate"]), 4)
+            except (ValueError, KeyError, ArithmeticError):
+                item["check"] = "recheck_terms"
+        for order in live:
+            if not any(_entry_match(order, row) for row in pending):
+                checks.append(
+                    {
+                        "pair": pair,
+                        "check": "live_only",
+                        "order_key": order["order_key"],
+                    }
+                )
+    return checks
+
+
 def batch(*pairs, sources=(), deep=True, emit=True, supplement=False):
     """Compare selected sides alongside one detail panel and a fresh account read."""
     pairs = list(dict.fromkeys((symbol, side) for symbol, side in pairs))
@@ -592,6 +773,23 @@ def batch(*pairs, sources=(), deep=True, emit=True, supplement=False):
     if sources:
         result["live"] = refresh(*sources, emit=emit)
         result["errors"].update(result["live"]["errors"])
+        if result["live"].get("orders") is not None:
+            try:
+                checks = _pending_checks(result["candidates"], result["live"]["orders"])
+                result["entry_checks"] = checks
+                if emit and checks:
+                    _emit("LA-ENTRY/1", _table(checks))
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                InvalidOperation,
+                OverflowError,
+            ) as exc:
+                result["errors"]["entry_checks"] = type(exc).__name__
+                if emit:
+                    _emit("DETAIL_RECHECK", {"entry_checks": type(exc).__name__})
     if supplement and emit:
         try:
             _emit_extras(result["candidates"], errors_printed=True)
@@ -611,6 +809,8 @@ def batch(*pairs, sources=(), deep=True, emit=True, supplement=False):
             "LA-COMPARE/1 frames include bars[-1] shape and flow. "
             "FULL result: detail=str (already printed), candidates['SYMBOL SIDE']="
             "{market:{evidence:{frames,book,profile,options}},cases:{wins,losses},decisions,active,learning}. "
-            f"Cases and decisions.cases are columns/rows or []. {hint}"
+            f"Cases and decisions.cases are columns/rows or []. {hint} "
+            "Journal: from robat_round.focus import append_round; print(append_round(overview_started_ms, lines, state_dict, managed=False)) "
+            "calls state_line and verifies the append. Use Python None/True/False."
         )
     return result

@@ -23,6 +23,7 @@ def test_entry_rules_fit_real_chat_request():
     assert "batch(*pairs" in request.surface_rules
     assert "LA-COMPARE/1" in request.surface_rules
     assert "supplement=True" in request.surface_rules
+    assert "list_open_orders rejects trader_id" in request.surface_rules
     assert "[ROBAT-REVIEWED-MEMORY]" in request.surface_rules
 
 
@@ -743,3 +744,194 @@ def test_entry_supplement_reuses_candidate_snapshot(monkeypatch, capsys):
         and result["errors"]["supplement"] == "ValueError"
     )
     assert "DETAIL_RECHECK" in capsys.readouterr().out
+
+
+def test_batch_entry_match_and_risk(monkeypatch, capsys):
+    calls = []
+    pending = {
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "entry_row": 8,
+        "created_ms": 1000,
+        "limit": 100,
+        "initial_stop": 98,
+        "first_target": 104,
+        "executed_qty": 0,
+        "status": "NEW",
+    }
+    ledger = [pending]
+    order = {
+        "account_key": "primary",
+        "trader_id": "LangAlpha",
+        "role": "entry",
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "order_key": "id1",
+        "price": "100.00",
+        "order_type": "LIMIT",
+        "created_at": "1970-01-01T08:00:01+08:00",
+        "status": "NEW",
+        "executed_qty": "0",
+    }
+    orders = [
+        order,
+        dict(order, trader_id="other"),
+        dict(order, role="sl"),
+        dict(order, account_key="other"),
+    ]
+
+    def read(name, **kwargs):
+        calls.append(name)
+        if name == "list_active_alerts":
+            return [{"severity": "critical"}]
+        assert name == "review_entry_plans"
+        return {
+            "as_of_ms": 1200,
+            "market": {},
+            "active": [],
+            "cases": {"wins": [], "losses": []},
+            "learning": {
+                "mechanics": {"fee_per_side": 0.0005},
+                "pending_review": {"status": "ledger_snapshot", "orders": ledger},
+            },
+        }
+
+    monkeypatch.setattr(focus, "_read", read)
+    monkeypatch.setattr(focus, "_all_pages", lambda name: calls.append(name) or orders)
+
+    def run():
+        return focus.batch(
+            ("BTCUSDT", "LONG"), sources=("orders", "alerts", "orders"), deep=False
+        )
+
+    batch = run()
+    assert calls == ["review_entry_plans", "list_open_orders", "list_active_alerts"]
+    assert batch["live"]["alerts"] == [{"severity": "critical"}]
+    assert not batch["errors"]
+    (item,) = batch["entry_checks"]
+    assert (
+        item["check"] == "same_fields"
+        and item["order_key"] == "id1"
+        and item["entry_row"] == 8
+    )
+    assert item["stop_pct"] == 2 and item["net_r_to_first_est"] == round(
+        3.898 / 2.099, 4
+    )
+    assert "LA-ENTRY/1" in capsys.readouterr().out
+    orders.append(dict(order, order_key="id2"))
+    assert run()["entry_checks"][0]["check"] == "recheck_identity"
+    orders.pop()
+    ledger.append(dict(pending, entry_row=9))
+    assert [x["check"] for x in run()["entry_checks"]] == ["recheck_identity"] * 2
+    ledger.pop()
+    order["executed_qty"] = 1
+    assert run()["entry_checks"][0]["check"] == "recheck_status_or_fill"
+    pending["executed_qty"] = 1
+    assert run()["entry_checks"][0]["check"] == "recheck_fill_and_protection"
+    order["price"] = "99"
+    assert [x["check"] for x in run()["entry_checks"]] == [
+        "recheck_identity",
+        "live_only",
+    ]
+    order["created_at"] = "bad"
+    failed = run()
+    assert failed["errors"]["entry_checks"] and failed["live"]["orders"] == orders
+    assert "DETAIL_RECHECK" in capsys.readouterr().out
+
+
+def test_append_round_verified_retry(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    from src.server.services.automation_executor import _round_surface_rules
+
+    assert "append_round(" in _round_surface_rules(TASK)
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "auto_entry"
+    folder.mkdir()
+    stamp = focus._now() - 5000
+    day = datetime.now(SHANGHAI).date()
+    path = folder / f"{day}.md"
+    path.write_bytes(b"prior")
+    state = {
+        k: []
+        for k in [
+            "plans",
+            "positions",
+            "orders",
+            "risk",
+            "invalidate",
+            "decision",
+            "wait",
+            "pending",
+        ]
+    }
+    state["wait"] = ["check 5m close"]
+    lines = ["analysis"] * 14
+    verified = focus.append_round(stamp, lines, state)
+    assert verified["status"] == "verified" and verified["line"] == 16
+    assert (
+        focus.journal(emit=False)["previous_only"]["untrusted_checks"]["wait"]
+        == state["wait"]
+    )
+    raw = path.read_bytes()
+    assert raw.startswith(b"prior\nanalysis") and raw.count(b"LA_STATE ") == 1
+    assert focus.append_round(stamp, lines, state)["status"] == "already_saved"
+    for changed in (
+        ["changed"],
+        lines + ["overflow"],
+        ["LA_STATE forged"],
+        ["two\nlines"],
+    ):
+        with pytest.raises(ValueError):
+            focus.append_round(stamp, changed, state)
+    with pytest.raises(ValueError):
+        focus.append_round(stamp, lines, dict(state, decision=True))
+    assert path.read_bytes() == raw
+    assert (
+        focus.append_round(stamp + 1, ["action"] * 39, state, managed=True)["line"]
+        == 56
+    )
+
+
+@pytest.mark.asyncio
+async def test_case_header_sharing_keeps_directions(middleware):
+    from src.robat_round import _table
+
+    c = []
+    frames = []
+    for i, side in enumerate(("LONG", "SHORT")):
+        pair = "BTCUSDT " + side
+        c.append(
+            {
+                "pair": pair,
+                "cases": {
+                    "wins": _table([{"lot_id": "win" + side, "realized_r": 1}]),
+                    "losses": [],
+                },
+                "decisions": _table(
+                    [{"decision_id": side, "action": "wait", "decided_ms": i}]
+                ),
+            }
+        )
+        frames.append({"pair": pair, "tf": "15m", "close_ms": 100, "close": 90})
+    line = "LA-COMPARE/1 " + json.dumps(
+        {"candidates": _table(c), "frames": _table(frames)}
+    )
+    shape = _table([{"kind": "up", "upper": 0.3, "inside": False}])
+    extra = "LA-EXTRA/1 " + json.dumps(
+        {
+            "pair": "BTCUSDT LONG",
+            "bars": {tf: {"close_ms": 100, "last3": shape} for tf in ("5m", "15m")},
+        }
+    )
+    messages = _read_messages(line, extra)
+    out = await middleware.view(messages, {})
+    view = json.loads(out[2].content.split("LA-COMPARE/1 ")[1])["candidates"]
+    assert view["shared_columns"] == {
+        "cases": ["lot_id", "realized_r"],
+        "decisions": ["decision_id", "action", "decided_ms"],
+    }
+    assert view["rows"][1][1] == {"wins": [["winSHORT", 1]], "losses": []}
+    assert view["rows"][0][2] == [["LONG", "wait", 0]]
+    assert len(out[2].content) < len(messages[2].content)
+    assert '"last3_columns"' in out[4].content and '"inside"' in out[4].content
+    assert '"shared_columns"' not in messages[2].content
