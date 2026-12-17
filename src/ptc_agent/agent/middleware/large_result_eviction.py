@@ -134,6 +134,7 @@ class LargeResultEvictionMiddleware(AgentMiddleware):
         backend: BackendProtocol,
         tool_token_limit_before_evict: int = 40000,
         eviction_dir: str = WorkspaceLayout.LARGE_TOOL_RESULTS_DIR,
+        entry_panels: bool = False,
     ) -> None:
         """Initialize the large result eviction middleware.
 
@@ -145,6 +146,7 @@ class LargeResultEvictionMiddleware(AgentMiddleware):
         self.backend = backend
         self._tool_token_limit_before_evict = tool_token_limit_before_evict
         self._eviction_dir = eviction_dir
+        self._entry_panels = entry_panels
 
     async def _aprocess_large_message(
         self,
@@ -282,4 +284,18 @@ class LargeResultEvictionMiddleware(AgentMiddleware):
             return await handler(request)
 
         tool_result = await handler(request)
+        if (
+            self._entry_panels
+            and self._tool_token_limit_before_evict
+            and request.tool_call["name"] == "ExecuteCode"
+            and isinstance(tool_result, ToolMessage)
+        ):
+            from .entry_panel import project_panel
+
+            tool_result = await project_panel(
+                tool_result,
+                request.tool_call.get("args", {}).get("code"),
+                self.backend,
+                self._eviction_dir,
+            )
         return await self._aintercept_large_tool_result(tool_result, request.runtime)

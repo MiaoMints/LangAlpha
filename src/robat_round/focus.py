@@ -459,9 +459,15 @@ def candidates(*pairs, emit=True, grouped=False):
 def extras(*pairs):
     """Fetch only supplementary candidate evidence, without rerunning the panel."""
     results = candidates(*pairs, emit=False)
+    _emit_extras(results)
+    return results
+
+
+def _emit_extras(results, *, errors_printed=False):
     for pair, result in results.items():
         if "recheck" in result:
-            _emit(pair, result)
+            if not errors_printed:
+                _emit(pair, result)
             continue
         market = result.get("market") or {}
         evidence = market.get("evidence") or {}
@@ -485,7 +491,6 @@ def extras(*pairs):
                 },
             },
         )
-    return results
 
 
 # Match complete known rows only. Any new wording, missing data or error
@@ -556,7 +561,7 @@ def _deep(symbols):
     return process.stdout
 
 
-def batch(*pairs, sources=(), deep=True, emit=True):
+def batch(*pairs, sources=(), deep=True, emit=True, supplement=False):
     """Compare selected sides alongside one detail panel and a fresh account read."""
     pairs = list(dict.fromkeys((symbol, side) for symbol, side in pairs))
     if not pairs or any(
@@ -587,13 +592,25 @@ def batch(*pairs, sources=(), deep=True, emit=True):
     if sources:
         result["live"] = refresh(*sources, emit=emit)
         result["errors"].update(result["live"]["errors"])
+    if supplement and emit:
+        try:
+            _emit_extras(result["candidates"], errors_printed=True)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            result["errors"]["supplement"] = type(exc).__name__
+            _emit(
+                "DETAIL_RECHECK", {"symbols": symbols, "supplement": type(exc).__name__}
+            )
     result["finished_ms"] = _now()
     if emit and any("recheck" not in row for row in result["candidates"].values()):
+        hint = (
+            "LA-EXTRA/1 uses the same snapshot. Refresh only gaps or changed data."
+            if supplement
+            else "For gaps call extras(*pairs) once for book/profile/options and last 3 shapes."
+        )
         print(
             "LA-COMPARE/1 frames include bars[-1] shape and flow. "
             "FULL result: detail=str (already printed), candidates['SYMBOL SIDE']="
             "{market:{evidence:{frames,book,profile,options}},cases:{wins,losses},decisions,active,learning}. "
-            "Cases and decisions.cases are columns/rows or []. For gaps call extras(*pairs) "
-            "once for book/profile/options and last 3 shapes, never rerun batch for field discovery."
+            f"Cases and decisions.cases are columns/rows or []. {hint}"
         )
     return result

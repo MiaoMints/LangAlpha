@@ -98,8 +98,99 @@ def _order_changes(table, seen, location):
     }
 
 
+def _valid_table(table):
+    if not isinstance(table, dict) or set(table) != {"columns", "rows"}:
+        return False
+    names, rows = table["columns"], table["rows"]
+    return (
+        isinstance(names, list)
+        and bool(names)
+        and all(isinstance(key, str) and key for key in names)
+        and len(names) == len(set(names))
+        and isinstance(rows, list)
+        and all(isinstance(row, list) and len(row) == len(names) for row in rows)
+    )
+
+
+def _pack_table(table, nested=()):
+    """Factor only exact common values. Keep each row individually addressable."""
+    if not _valid_table(table) or len(table["rows"]) < 2:
+        return table
+    names = table["columns"]
+    common = {}
+    columns = []
+    data = []
+    for key, values in zip(names, zip(*table["rows"], strict=True), strict=True):
+        if (
+            key not in ("symbol", "pair", "tf")
+            and len({json.dumps(v, allow_nan=False) for v in values}) == 1
+        ):
+            common[key] = values[0]
+        elif key in nested and all(isinstance(v, dict) and v for v in values):
+            fields = list(dict.fromkeys(field for v in values for field in v))
+            for field in fields:
+                columns.append(f"{key}.{field}")
+                # Missing and explicit null are different feed states.
+                data.append([v.get(field, {"absent": True}) for v in values])
+        else:
+            columns.append(key)
+            data.append(values)
+    if not columns or len(set(columns)) != len(columns) or common.keys() & set(columns):
+        return table
+    result = {"columns": columns, "rows": list(zip(*data, strict=True))}
+    if common:
+        result["same_for_all_rows"] = common
+    return result if len(json.dumps(result)) < len(json.dumps(table)) else table
+
+
+def _comparison_view(payload, seen, location):
+    """A repeated pair may share an exact closed frame, never its live review."""
+    data = json.loads(payload)
+    if set(data) != {"candidates", "frames"} or not data["frames"]:
+        return payload
+    frames = data["frames"]
+    if not _valid_table(frames) or not _valid_table(data["candidates"]):
+        return payload
+    if not frames["rows"] or not data["candidates"]["rows"]:
+        return payload
+    names = frames["columns"]
+    if names[:3] != ["pair", "tf", "close_ms"] or len(set(names)) != len(names):
+        return payload
+    if data["candidates"]["columns"][0] != "pair":
+        return payload
+    pairs = {row[0] for row in data["candidates"]["rows"]}
+    current = []
+    repeated = []
+    identities = set()
+    for row in frames["rows"]:
+        identity = tuple(row[:3])
+        if not all(identity) or row[0] not in pairs or identity in identities:
+            return payload
+        identities.add(identity)
+        key = ("frame", tuple(names), json.dumps(row, allow_nan=False))
+        if key in seen:
+            repeated.append([*row[:3], seen[key]])
+        else:
+            current.append(row)
+    for row in current:
+        seen[("frame", tuple(names), json.dumps(row, allow_nan=False))] = location
+    if repeated:
+        data["identical_frames"] = {
+            "columns": [*names[:3], "identical_to"],
+            "rows": repeated,
+        }
+    data["frames"] = _pack_table({"columns": names, "rows": current})
+    data["candidates"] = _pack_table(data["candidates"], ("signals_15m",))
+    result = json.dumps(
+        data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+    return result if len(result) < len(payload) else payload
+
+
 def _project_line(line, seen, location):
     """Refer only to exact, visible earlier values. Never infer freshness."""
+    if line.startswith("LA-COMPARE/1 {"):
+        return "LA-COMPARE/1 " + _comparison_view(line.split(" ", 1)[1], seen, location)
     if line.startswith(("LA-LIVE/1 ", "LA-READ/2 ", "LA-READ/1 ")):
         prefix, _, payload = line.partition(" ")
         fields = ("market", "history", "closed", "orders", "active", "accounts")
@@ -139,9 +230,51 @@ def _project_line(line, seen, location):
                 changed = True
                 continue
         seen[identity] = location
+    market = data.get("market")
+    if prefix == "LA-READ/2" and isinstance(market, dict) and market.get("universe"):
+        for key in ("universe", "nearest"):
+            if key in market:
+                packed = _pack_table(market[key], ("sentinel_signals_15m",))
+                changed |= packed is not market[key]
+                market[key] = packed
+    if prefix == "LA-READ/2":
+        for parent, key in (
+            ("history", "items"),
+            ("plans", "active"),
+            ("plans", "recent"),
+        ):
+            section = data.get(parent)
+            if isinstance(section, dict) and key in section:
+                packed = _pack_table(section[key])
+                changed |= packed is not section[key]
+                section[key] = packed
     if not changed:
         return line
     return prefix + " " + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def complete_read(code, text):
+    """Do not transform a partial batch, a write, or a failed live check."""
+    if (
+        not isinstance(code, str)
+        or not text.startswith("SUCCESS\n")
+        or "robat_round" not in code
+        or re.search(
+            r"\b(?:submit_signal|manage_position|cancel_pending_entry|record_decision|save_entry_plan)\b",
+            code,
+        )
+        or any(
+            marker in text
+            for marker in ("SECTION_ERROR", "Traceback", "DETAIL_RECHECK", '"recheck":')
+        )
+    ):
+        return False
+    for line in text.splitlines():
+        if line.startswith(("LA-LIVE/1 ", "LA-READ/2 ", "LA-READ/1 ")):
+            data = json.loads(line.split(" ", 1)[1])
+            if not isinstance(data, dict) or data.get("errors") or data.get("recheck"):
+                return False
+    return True
 
 
 def entry_view(view, start):
@@ -163,14 +296,8 @@ def entry_view(view, start):
         try:
             if call["name"] == "Bash":
                 output = _journal_tail(call["args"]["command"], text)
-            elif (
-                call["name"] == "ExecuteCode"
-                and text.startswith("SUCCESS\n")
-                and "robat_round" in call["args"]["code"]
-                and not re.search(
-                    r"\b(?:submit_signal|manage_position|cancel_pending_entry|record_decision|save_entry_plan)\b",
-                    call["args"]["code"],
-                )
+            elif call["name"] == "ExecuteCode" and complete_read(
+                call["args"]["code"], text
             ):
                 pending = seen.copy()
                 output = "\n".join(

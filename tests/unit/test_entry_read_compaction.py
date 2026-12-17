@@ -22,6 +22,7 @@ def test_entry_rules_fit_real_chat_request():
     )
     assert "batch(*pairs" in request.surface_rules
     assert "LA-COMPARE/1" in request.surface_rules
+    assert "supplement=True" in request.surface_rules
     assert "[ROBAT-REVIEWED-MEMORY]" in request.surface_rules
 
 
@@ -472,3 +473,273 @@ def test_extras_reads_each_pair_once_and_preserves_errors(monkeypatch, capsys):
     assert row["book"]["obi20"] == 0.12 and row["options"] is None
     assert row["bars"]["15m"]["last3"]["rows"] == [[1], [2], [3]]
     assert len(data["BTCUSDT LONG"]["market"]["evidence"]["frames"]["15m"]["bars"]) == 4
+
+
+def _read_messages(*outputs):
+    messages = [HumanMessage(TASK)]
+    for i, text in enumerate(outputs):
+        tc = {
+            "name": "ExecuteCode",
+            "id": str(i),
+            "args": {"code": "from robat_round.focus import batch"},
+        }
+        messages.extend(
+            [
+                AIMessage("", tool_calls=[tc]),
+                ToolMessage("SUCCESS\n" + text, tool_call_id=str(i)),
+            ]
+        )
+    return messages
+
+
+@pytest.mark.asyncio
+async def test_entry_universe_preserves_missing_null_and_all_symbols(middleware):
+    from src.robat_round import SYMBOLS, _table
+
+    rows = [
+        {
+            "symbol": symbol,
+            "observed_ms": 1712345678000,
+            "sentinel_signals_15m": {
+                "phase": str(i),
+                "vegas": "warming" if i == 0 else "ready",
+                "divergence": None,
+                "cvd": -i,
+                "poc_atr": 0.1,
+                "value": "inside",
+            },
+        }
+        for i, symbol in enumerate(SYMBOLS)
+    ]
+    del rows[1]["sentinel_signals_15m"]["divergence"]
+    payload = {
+        "market": {"universe": _table(rows)},
+        "sampled_ms": {"market": 3},
+        "finished_ms": 5,
+        "risk": {"halted": True},
+        "plans": {"learning": {"pinned": True}},
+        "errors": {},
+    }
+    line = "LA-READ/2 " + json.dumps(payload, separators=(",", ":"))
+    messages = _read_messages(line)
+    output = (await middleware.view(messages, {}))[-1].content
+    assert len(output) < len(line)
+    data = json.loads(output.split("LA-READ/2 ")[1])
+    assert data["risk"] == payload["risk"] and data["plans"] == payload["plans"]
+    table = data["market"]["universe"]
+    assert table["same_for_all_rows"] == {"observed_ms": 1712345678000}
+    assert len(table["rows"]) == len(SYMBOLS) == 17
+    for actual, original in zip(table["rows"], rows, strict=True):
+        row = dict(zip(table["columns"], actual, strict=True))
+        assert row["symbol"] == original["symbol"]
+        assert row["sentinel_signals_15m.divergence"] == original[
+            "sentinel_signals_15m"
+        ].get("divergence", {"absent": True})
+        for field, value in original["sentinel_signals_15m"].items():
+            assert row["sentinel_signals_15m." + field] == value
+    assert messages[-1].content.endswith(line)
+    messages[-1].content += '\nLA-LIVE/1 {"errors":{"orders":"TimeoutError"}}'
+    assert await middleware.view(messages, {}) == messages
+
+
+@pytest.mark.asyncio
+async def test_entry_compare_uses_visible_exact_frames_only(middleware):
+    from src.robat_round import _table
+
+    def render(side="LONG", close_ms=100, price=303, observed=80):
+        pair = "BTCUSDT " + side
+        return "LA-COMPARE/1 " + json.dumps(
+            {
+                "frames": _table(
+                    [
+                        {
+                            "pair": pair,
+                            "tf": "15m",
+                            "close_ms": close_ms,
+                            "price": price,
+                            "signals": ["bull"] * 60,
+                        }
+                    ]
+                ),
+                "candidates": _table([{"pair": pair, "observed_ms": observed}]),
+            },
+            separators=(",", ":"),
+        )
+
+    messages = _read_messages(
+        render(),
+        render(observed=90),
+        render("SHORT"),
+        render(price=302),
+        render(close_ms=200),
+    )
+    view = await middleware.view(messages, {})
+    assert "identical_frames" in view[4].content and "call 0 line 2" in view[4].content
+    assert "90" in view[4].content and "bull" not in view[4].content
+    assert view[5:] == messages[5:]
+    cut = [messages[0], *messages[3:]]
+    assert await middleware.view(cut, {}) == cut
+    messages[0].content = TASK.replace(":entry]", ":patrol]")
+    assert await middleware.view(messages, {}) == messages
+
+
+def _panel_message():
+    lines = [
+        "=== round_snapshot detail | BTCUSDT | stop=None ===",
+        "=== BTCUSDT panel ===",
+        *[f"[{i}. market]" for i in range(5)],
+        "  OI: 1200",
+        "  VWAP: 161.50",
+    ]
+    for key, (_, columns) in focus._PANEL_ROWS.items():
+        lines.append(f"{key} {columns} (ago in bars)")
+        for tf in ("4h", "1h", "15m", "5m"):
+            lines.append(
+                key
+                + " "
+                + " ".join(
+                    tf if k == "tf" else "BUY" if k == "UTnow" else "12345.67"
+                    for k in columns.split()
+                )
+            )
+    lines.extend(
+        [
+            "  \u4e0a\u65b9\u963b\u529b\u951a: nearest / second / " + "far " * 130,
+            "[elapsed] 0.4s",
+        ]
+    )
+    panel = "\n".join(lines)
+    output = (
+        'SUCCESS\nLA-COMPARE/1 {"candidates":{"columns":["pair"],"rows":[["BTCUSDT LONG"]]}}\n'
+        + panel
+        + '\nLA-LIVE/1 {"risk":{"halted":true},"errors":{}}'
+    )
+    return panel, ToolMessage(
+        output, name="ExecuteCode", tool_call_id="first", artifact={"id": "abc"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_panel_archives_only_the_panel_and_fails_open():
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from deepagents.backends.protocol import WriteResult
+
+    from ptc_agent.agent.middleware.large_result_eviction import (
+        LargeResultEvictionMiddleware,
+    )
+
+    panel, msg = _panel_message()
+    code = "from robat_round.focus import batch\nbatch(('BTCUSDT','LONG'))"
+    backend = SimpleNamespace(awrite=AsyncMock(return_value=WriteResult(path="saved")))
+
+    async def run(message=msg, script=code, enabled=True):
+        eviction = LargeResultEvictionMiddleware(
+            backend=backend, entry_panels=enabled, eviction_dir="thread123"
+        )
+        request = SimpleNamespace(
+            runtime=None, tool_call={"name": "ExecuteCode", "args": {"code": script}}
+        )
+        handler = AsyncMock(return_value=message)
+        result = await eviction.awrap_tool_call(request, handler)
+        handler.assert_awaited_once_with(request)
+        return result
+
+    assert await run(enabled=False) is msg
+    assert await run(script=code + "\nmanage_position()") is msg
+    for before, after in [
+        ("BTCUSDT LONG", "ETHUSDT LONG"),
+        ("OI:", "SECTION_ERROR"),
+        ('"errors":{}', '"errors":{"orders":"timeout"}'),
+        ("CT tf", "CT bad"),
+        ("[3.", "[9."),
+        ("SUCCESS", "ERROR"),
+        ("VWAP:", "account_key:"),
+    ]:
+        broken = msg.model_copy(update={"content": msg.content.replace(before, after)})
+        assert await run(broken) is broken
+    backend.awrite.assert_not_awaited()
+    output = await run()
+    path = f"thread123/panel-{sha256(panel.encode()).hexdigest()[:24]}.txt"
+    backend.awrite.assert_awaited_once_with(path, panel, overwrite=True)
+    assert (
+        path in output.content
+        and "raw line 2" in output.content
+        and len(output.content) < len(msg.content)
+    )
+    assert (
+        output.artifact == msg.artifact
+        and "far " in msg.content
+        and "far " not in output.content
+    )
+    for part in (
+        '"halted":true',
+        "nearest / second",
+        "OI: 1200",
+        "VWAP: 161.50",
+        "CT 4h",
+        "BUY",
+        "HA 15m",
+    ):
+        assert part in output.content
+    backend.awrite.return_value = WriteResult(error="disk full")
+    assert await run() is msg
+    backend.awrite.side_effect = TimeoutError
+    assert await run() is msg
+
+
+def test_entry_supplement_reuses_candidate_snapshot(monkeypatch, capsys):
+    reads = []
+
+    def read(name, symbol, side):
+        reads.append((name, symbol, side))
+        if side == "SHORT":
+            raise TimeoutError
+        evidence = {
+            "book": {"obi20": -0.31},
+            "options": {"pcr": 1.5},
+            "profile": {"poc": 100},
+            "frames": {"15m": {"close_ms": 75, "bars": [{"body": 0.5}]}},
+        }
+        return {
+            "market": {symbol: {"observed_ms": 80, "evidence": evidence}},
+            "as_of_ms": 90,
+            "active": [],
+            "learning": {},
+            "cases": {"wins": [], "losses": []},
+        }
+
+    monkeypatch.setattr(focus, "_read", read)
+    monkeypatch.setattr(focus, "_deep", lambda symbols: "details")
+    pairs = [("BTCUSDT", "LONG"), ("BTCUSDT", "SHORT")]
+    result = focus.batch(*pairs, supplement=True)
+    text = capsys.readouterr().out
+    assert reads == [("review_entry_plans", *pair) for pair in pairs]
+    assert result["errors"] == {"BTCUSDT SHORT": "TimeoutError"}
+    assert text.count("TimeoutError") == 1 and text.count("LA-EXTRA/1 {") == 1
+    extra = json.loads(text.split("LA-EXTRA/1 ")[1].splitlines()[0])
+    assert extra["observed_ms"] == 80 and extra["profile"]["poc"] == 100
+    assert extra["options"]["pcr"] == 1.5 and extra["book"]["obi20"] == -0.31
+    assert extra["bars"]["15m"]["last3"]["rows"] == [[0.5]]
+    focus.batch(*pairs)
+    assert "LA-EXTRA/1" not in capsys.readouterr().out
+    focus.batch(*pairs, supplement=True, emit=False)
+    assert not capsys.readouterr().out
+
+    def invalid_extra(*args, **kwargs):
+        raise ValueError
+
+    monkeypatch.setattr(focus, "_emit_extras", invalid_extra)
+    monkeypatch.setattr(
+        focus,
+        "refresh",
+        lambda *args, **kwargs: {"risk": {"halted": True}, "errors": {}},
+    )
+    result = focus.batch(*pairs, supplement=True, sources=("risk",))
+    assert (
+        result["live"]["risk"]["halted"]
+        and result["errors"]["supplement"] == "ValueError"
+    )
+    assert "DETAIL_RECHECK" in capsys.readouterr().out

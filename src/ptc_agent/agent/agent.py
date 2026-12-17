@@ -1431,7 +1431,9 @@ class PTCAgent:
                 # stream, which would show a refused write as done.
                 TimeUpToolStopMiddleware(),
                 LargeResultEvictionMiddleware(
-                    backend=backend, eviction_dir=eviction_dir
+                    backend=backend,
+                    eviction_dir=eviction_dir,
+                    entry_panels=entry_run and bool(short_thread_id),
                 ),
                 subagent_task_middleware,
                 # Ends a quiet wake turn before the credit gate, steering and
