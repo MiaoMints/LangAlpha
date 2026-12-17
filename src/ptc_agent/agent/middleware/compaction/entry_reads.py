@@ -389,7 +389,8 @@ def complete_read(code, text):
         # ignore a marker inside market data, a live result or a mixed line.
         if "SECTION_ERROR" in line and not (
             panel_finished
-            and line.strip() in {"no SECTION_ERROR key", "SECTION_ERROR: None"}
+            and line.strip()
+            in {"no SECTION_ERROR key", "SECTION_ERROR: None", "SECTION_ERROR None"}
         ):
             return False
         if line.startswith(("LA-LIVE/1 ", "LA-READ/2 ", "LA-READ/1 ")):

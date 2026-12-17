@@ -663,11 +663,16 @@ async def test_entry_panel_archives_only_the_panel_and_fails_open():
         broken = msg.model_copy(update={"content": msg.content.replace(before, after)})
         assert await run(broken) is broken
     backend.awrite.assert_not_awaited()
-    for note in ("no SECTION_ERROR key", "SECTION_ERROR: None"):
+    for note in ("no SECTION_ERROR key", "SECTION_ERROR: None", "SECTION_ERROR None"):
         diagnostic = msg.model_copy(update={"content": msg.content + "\n" + note})
         compressed = await run(diagnostic)
         assert "Full historical panel:" in compressed.content
         assert compressed.content.endswith(note)
+        assert '"halted":true' in compressed.content
+        mixed = diagnostic.model_copy(
+            update={"content": diagnostic.content + " timeout"}
+        )
+        assert await run(mixed) is mixed
         failed = diagnostic.model_copy(
             update={"content": diagnostic.content + "\nSECTION_ERROR: feed"}
         )
