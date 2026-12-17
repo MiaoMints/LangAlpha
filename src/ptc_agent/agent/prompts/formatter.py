@@ -550,6 +550,62 @@ def format_registry_tools(
         return ""
 
 
+# Only these read wrappers have a stable, task-specific guide. Unknown tools
+# (especially new actions) keep their complete contracts in the baseline.
+_ENTRY_READS = frozenset(
+    [
+        "list_active_positions",
+        "list_closed_positions",
+        "get_position_detail",
+        "list_open_orders",
+        "list_order_history",
+        "list_fills",
+        "list_signals",
+        "list_active_alerts",
+        "get_symbol_bars",
+        "list_analysis_messages",
+        "get_risk_view",
+        "list_traders_risk",
+        "list_accounts",
+        "get_dashboard",
+        "list_reconciliation_logs",
+        "get_trader_open_positions",
+        "get_runtime_settings",
+        "get_opportunity_signals",
+        "entry_research",
+        "review_entry_plans",
+        "replay_entry_plan",
+    ]
+)
+
+
+def entry_tool_summary(registry: Any, original: str) -> str:
+    """Shorten only exact built-in listings, preserving the session's exposure policy."""
+    catalog = read_registry_tools(registry)
+    if not catalog or not original:
+        return original
+    for name, allowed in (
+        ("robat", _ENTRY_READS),
+        ("price_data", {"get_stock_data", "get_asset_data", "get_short_data"}),
+    ):
+        config = catalog.server_configs.get(name)
+        tools = catalog.tools_by_server.get(name)
+        if not config or not tools or _is_workspace_source(config):
+            continue
+        full = "\n".join(_format_server_detailed(name, tools, config))
+        if original.count(full) != 1:
+            continue
+        brief = [
+            {**tool, "description": (tool.get("description") or "").partition("\n")[0]}
+            if tool["name"] in allowed
+            else tool
+            for tool in tools
+        ]
+        index = "\n".join(_format_server_detailed(name, brief, config))
+        original = original.replace(full, index, 1)
+    return original
+
+
 def build_tool_summary_from_registry(mcp_registry: Any, *, mode: str = "full") -> str:
     """Build a formatted MCP tool summary from a registry instance.
 

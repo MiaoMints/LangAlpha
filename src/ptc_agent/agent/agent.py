@@ -127,6 +127,7 @@ from ptc_agent.agent.prompts import (
     guidance_template_vars,
     workspace_path_vars,
 )
+from ptc_agent.agent.prompts.formatter import entry_tool_summary
 from ptc_agent.agent.subagents import create_subagents
 from ptc_agent.agent.subagents.assembly import subagent_compiler, task_middleware
 from ptc_agent.agent.subagents.merge import turn_roster
@@ -197,6 +198,17 @@ logger = structlog.get_logger(__name__)
 
 
 DEFAULT_MAX_CONCURRENT_TASK_UNITS = 3
+
+
+def _focused_entry(role, turn, workspace):
+    if role != "analyst" or not turn or turn.origin != "automation" or not workspace:
+        return False
+    rules = turn.surface_rules or ""
+    return (
+        workspace.name == "AI\u5206\u6790"
+        and rules.startswith("[ROBAT-REVIEWED-MEMORY] ")
+        and "LA-COMPARE/1" in rules
+    )
 
 
 class PTCAgent:
@@ -769,6 +781,9 @@ class PTCAgent:
         # The chart-annotation skill no longer gates its tools, but its switch
         # still does: a user who turned it off, or the plugin that ships it,
         # gets neither the tools nor the prompt line naming them.
+        entry_run = _focused_entry(role, turn_context, workspace)
+        if entry_run:
+            skill_registry.pop("chart-annotation", None)
         chart_annotation = "chart-annotation" in skill_registry
         # Subagents never bind the annotation tools (see where they are
         # appended), so neither their manifest nor a preload may offer the
@@ -983,6 +998,8 @@ class PTCAgent:
         # then rebuild the block on every turn.
         if tool_summary is None:
             tool_summary = self._get_tool_summary(mcp_registry)
+        if entry_run:
+            tool_summary = entry_tool_summary(mcp_registry, tool_summary)
         # The roster the baseline freezes into <subagents>, resolved here for
         # the same reason. Not the static prompt: a user's edit to their own
         # subagent, or a request naming the ones it runs, would move the
@@ -1353,7 +1370,7 @@ class PTCAgent:
         # after the subagent snapshot: comments are sent to a thread, and a
         # subagent has no thread of its own. On every turn, not only those
         # carrying comments, so the tool list holds still for the prompt cache.
-        if thread_id:
+        if thread_id and not entry_run:
             tools.append(create_reply_to_comment_tool())
 
         # What will report back to the thread, main agent only for the same

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -455,6 +456,92 @@ def candidates(*pairs, emit=True, grouped=False):
     return results
 
 
+def extras(*pairs):
+    """Fetch only supplementary candidate evidence, without rerunning the panel."""
+    results = candidates(*pairs, emit=False)
+    for pair, result in results.items():
+        if "recheck" in result:
+            _emit(pair, result)
+            continue
+        market = result.get("market") or {}
+        evidence = market.get("evidence") or {}
+        frames = evidence.get("frames") or {}
+        _emit(
+            "LA-EXTRA/1",
+            {
+                "pair": pair,
+                "as_of_ms": result["as_of_ms"],
+                "observed_ms": market.get("observed_ms"),
+                "book": evidence.get("book"),
+                "options": evidence.get("options"),
+                "profile": evidence.get("profile"),
+                "bars": {
+                    tf: {
+                        "close_ms": frame.get("close_ms"),
+                        "last3": _table((frame.get("bars") or [])[-3:]),
+                    }
+                    for tf, frame in frames.items()
+                    if tf in ("5m", "15m")
+                },
+            },
+        )
+    return results
+
+
+# Match complete known rows only. Any new wording, missing data or error
+# stays verbatim. The original panel is also available in batch()['detail'].
+_TREND = re.compile(
+    r"\s*(\d+[mh]): UT=(\S+) \u6b62\u635f\u7ebf=([^ (]+)\(\u8ddd\u6536\u76d8 (\S+%)\) \u5f53\u6839=([^ (]+)"
+    r"\(\u4e0a\u6b21 (\S+) (\d+) \u6839\u524d\) \| HMA=(\S+) (\S+) \u5df2 (\d+) \u6839/\u9884\u8ba1 (\S+) \u6839\((\S+%)\) "
+    r"\u7ffb\u8f6c=(\S+) \| ST=(\S+) \u7ebf=([^ (]+)\(\u8ddd\u6536\u76d8 (\S+%)\) \u5f53\u6839=([^ (]+)\(\u4e0a\u6b21\u7ffb\u8f6c (\d+) \u6839\u524d\)"
+)
+_ENERGY = re.compile(
+    r"\s*(\d+[mh]): \u80fd\u91cf\u8721\u70db=([^ (]+)\(\u8fde\u7eed (\d+) \u6839\) \| DIF=(\S+) DEA=(\S+) HAC=(\S+) MA3=(\S+) "
+    r"\| Z=(\S+) \u5e26\u4f4d=(\S+) \| \u6446\u52a8=(\S+) \u5f53\u6839\u9501\u5b9a=(\S+) \| \u9876 ([^ (]+)\((\d+) \u6839\u524d\) / \u5e95 ([^ (]+)\((\d+) \u6839\u524d\)"
+)
+_PANEL_ROWS = {
+    "CT": (
+        _TREND,
+        "tf UT UTstop UTdistClose UTnow UTlast UTago HMA dir bars expected progress flip ST STline STdistClose STnow flipAgo",
+    ),
+    "HA": (
+        _ENERGY,
+        "tf candle run DIF DEA HAC MA3 Z band swing lockNow top topAgo bottom bottomAgo",
+    ),
+}
+
+
+def _panel_view(text):
+    if "SECTION_ERROR" in text:
+        return text
+    output = []
+    headings = set()
+    shared = {}
+    for line in text.split("\n"):
+        if (
+            line.startswith(("[5. ", "[6. ", "[7. ", "[8. ", "  \u8bf4\u660e: "))
+            and len(line) > 45
+        ):
+            if line in shared:
+                output.append(shared[line])
+                continue
+            reference = f"panel-{len(shared) + 1}"
+            shared[line] = f"= {reference} (identical)"
+            line = f"{reference} {line}"
+        for key, (pattern, columns) in _PANEL_ROWS.items():
+            match = pattern.fullmatch(line)
+            if match:
+                if key not in headings:
+                    output.append(f"{key} {columns} (ago in bars)")
+                    headings.add(key)
+                output.append(key + " " + " ".join(match.groups()))
+                break
+        else:
+            output.append(line)
+    result = "\n".join(output)
+    return result if len(result) < len(text) else text
+
+
 def _deep(symbols):
     """Run the existing detail-only panel once, preserving every section."""
     process = subprocess.run(
@@ -495,7 +582,7 @@ def batch(*pairs, sources=(), deep=True, emit=True):
                 if "SECTION_ERROR" in result["detail"]:
                     result["errors"]["detail"] = "SECTION_ERROR"
                 if emit:
-                    print(result["detail"])
+                    print(_panel_view(result["detail"]))
     # Sample after the potentially slow panel, not before it.
     if sources:
         result["live"] = refresh(*sources, emit=emit)
@@ -504,8 +591,9 @@ def batch(*pairs, sources=(), deep=True, emit=True):
     if emit and any("recheck" not in row for row in result["candidates"].values()):
         print(
             "LA-COMPARE/1 frames include bars[-1] shape and flow. "
-            "For missing fields only: import json; from robat_round.focus import candidates; "
-            "rows=candidates(*missing_pairs,emit=False). "
-            "Use refresh for live checks. Reuse fresh detail."
+            "FULL result: detail=str (already printed), candidates['SYMBOL SIDE']="
+            "{market:{evidence:{frames,book,profile,options}},cases:{wins,losses},decisions,active,learning}. "
+            "Cases and decisions.cases are columns/rows or []. For gaps call extras(*pairs) "
+            "once for book/profile/options and last 3 shapes, never rerun batch for field discovery."
         )
     return result

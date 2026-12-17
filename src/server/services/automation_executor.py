@@ -530,12 +530,13 @@ def _round_surface_rules(instruction: str) -> str | None:
     if guard and "[ENTRY-FOCUS/1]" in body:
         guard += (
             "In each ExecuteCode block: import json; from robat_round.focus import first, overview, "
-            "guide, candidates, refresh, bars, state_line, batch, journal. "
+            "guide, candidates, refresh, bars, state_line, batch, journal, extras. "
             "batch(*pairs, sources=('orders','positions','risk')) includes --detail and "
             "candidates. Check errors, SECTION_ERROR, recheck and sampled_ms. "
             "Read LA-COMPARE/1 by pair: latest bar shape, flow, signals, levels, Vegas. "
-            "Do not repeat batch to inspect fields: emit=False still runs the full panel. "
-            "For missing fields use row=candidates(*missing_pairs,emit=False)['SYMBOL SIDE']; "
+            "batch returns detail=str, candidates=dict. emit=False still reruns the entire panel. "
+            "Collect all gaps in one extras(*pairs) for book/profile/options and recent shapes, "
+            "or row=candidates(*missing_pairs,emit=False)['SYMBOL SIDE']; "
             "see row['market']['evidence']['frames'][tf] (bars[-1] and flow if present). "
             "Order deltas list unchanged keys, absent keys and full new/changed rows. "
             "Absent means no longer listed; verify fills separately. "
@@ -543,7 +544,7 @@ def _round_surface_rules(instruction: str) -> str | None:
             "refresh('orders','positions','risk',emit=True) also supports active, accounts, "
             "signals and plans. orders/active return lists of dicts, not tables. "
             "positions['positions'] includes mark_price. Alerts: tools.robat.list_active_alerts(). "
-            "bars(symbol,'5m',20) returns closed rows. Check live bid/ask separately. "
+            "bars(symbol,'5m',20): list of dicts, open_time/close_time ms, open_price/high_price/low_price/close_price/volume. Check live bid/ask separately. "
             "Combine guides, reads and calculations. Append state_line(state_dict) for LA_STATE. "
         )
     return guard + (

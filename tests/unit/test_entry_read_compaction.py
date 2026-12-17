@@ -330,3 +330,145 @@ def test_plan_refresh_is_batched_and_keeps_list_contract(monkeypatch, capsys):
     assert "old rule" not in text
     assert view["orders"]["rows"] == [["x", "PARTIALLY_FILLED", 1]]
     assert view["plans"]["active"]["rows"] == [["a", "waiting"]]
+
+
+def test_entry_index_keeps_write_contracts_and_only_matches_autonomous_runs():
+    from types import SimpleNamespace
+
+    from ptc_agent.agent.agent import _focused_entry
+    from ptc_agent.agent.prompts.formatter import (
+        build_tool_summary_from_registry,
+        entry_tool_summary,
+    )
+    from ptc_agent.core.mcp_schema import MCPToolInfo
+    from src.server.services.automation_executor import _round_surface_rules
+
+    turn = SimpleNamespace(
+        origin="automation", surface_rules=_round_surface_rules(TASK)
+    )
+    workspace = SimpleNamespace(name="AI\u5206\u6790")
+    assert _focused_entry("analyst", turn, workspace)
+    assert not _focused_entry("chief_of_staff", turn, workspace)
+    assert not _focused_entry("analyst", turn, SimpleNamespace(name="other"))
+    turn.origin = None
+    assert not _focused_entry("analyst", turn, workspace)
+    turn.origin = "automation"
+    turn.surface_rules = _round_surface_rules(TASK.replace(":entry]", ":patrol]"))
+    assert not _focused_entry("analyst", turn, workspace)
+    server = SimpleNamespace(
+        name="robat",
+        enabled=True,
+        source="builtin",
+        description="robot",
+        instruction="confirm all writes",
+        tool_exposure_mode="detailed",
+    )
+    tools = [
+        MCPToolInfo(
+            name,
+            name + " summary\n\nsecond line " + name,
+            {"properties": {"symbol": {"type": "string"}}},
+            "robat",
+        )
+        for name in ("get_symbol_bars", "submit_signal", "future_tool")
+    ]
+    registry = SimpleNamespace(
+        get_all_tools=lambda: {"robat": tools},
+        config=SimpleNamespace(mcp=SimpleNamespace(servers=[server])),
+    )
+    original = build_tool_summary_from_registry(registry)
+    result = entry_tool_summary(registry, original)
+    assert "get_symbol_bars(symbol" in result and "confirm all writes" in result
+    assert (
+        "second line get_symbol_bars" in original
+        and "second line get_symbol_bars" not in result
+    )
+    assert "second line submit_signal" in result and "second line future_tool" in result
+    assert original == build_tool_summary_from_registry(registry)
+    assert entry_tool_summary(registry, "restricted") == "restricted"
+    server.source = "user"
+    assert entry_tool_summary(registry, original) == original
+
+
+def test_panel_projection_keeps_each_reading_and_raw_result(monkeypatch, capsys):
+    trend = "  15m: UT=bull \u6b62\u635f\u7ebf=81.035(\u8ddd\u6536\u76d8 +0.38%) \u5f53\u6839=BUY(\u4e0a\u6b21 BUY 0 \u6839\u524d) | HMA=82.63 down \u5df2 3 \u6839/\u9884\u8ba1 11 \u6839(27%) \u7ffb\u8f6c=NONE | ST=\u7a7a\u5934 \u7ebf=82.961(\u8ddd\u6536\u76d8 -1.88%) \u5f53\u6839=NONE(\u4e0a\u6b21\u7ffb\u8f6c 4 \u6839\u524d)"
+    energy = "   4h: \u80fd\u91cf\u8721\u70db=up(\u8fde\u7eed 3 \u6839) | DIF=-0.01 DEA=0.2 HAC=-0.1 MA3=0.06 | Z=+0.34 \u5e26\u4f4d=neutral | \u6446\u52a8=\u5df2\u8f6c\u5e95\u5bfb\u9876 \u5f53\u6839\u9501\u5b9a=NONE | \u9876 1.08(11 \u6839\u524d) / \u5e95 -1.09(45 \u6839\u524d)"
+    shared = "[5. Cross-Asset] BTC(+0.34%) > ETH(-0.02%) > SOL(-4.00%)"
+    panel = "\n".join(
+        [
+            "=== BTCUSDT",
+            shared,
+            trend,
+            energy,
+            "=== ETHUSDT",
+            shared,
+            trend.replace("81.035", "12.01"),
+            energy,
+            "unrecognized row",
+            shared + " updated",
+        ]
+    )
+    monkeypatch.setattr(focus, "_deep", lambda symbols: panel)
+    monkeypatch.setattr(
+        focus,
+        "_read",
+        lambda *a, **kw: {
+            "as_of_ms": 1,
+            "market": {},
+            "active": [],
+            "learning": {},
+            "cases": {"wins": [], "losses": []},
+        },
+    )
+    results = focus.batch(("BTCUSDT", "LONG"), ("ETHUSDT", "SHORT"))
+    printed = capsys.readouterr().out
+    assert results["detail"] == panel
+    assert (
+        "CT 15m bull 81.035 +0.38% BUY BUY 0 82.63 down 3 11 27% NONE \u7a7a\u5934 82.961 -1.88% NONE 4"
+        in printed
+    )
+    assert "CT 15m bull 12.01" in printed and "unrecognized row" in printed
+    assert (
+        printed.count(
+            "HA 4h up 3 -0.01 0.2 -0.1 0.06 +0.34 neutral \u5df2\u8f6c\u5e95\u5bfb\u9876 NONE 1.08 11 -1.09 45"
+        )
+        == 2
+    )
+    assert "= panel-1 (identical)" in printed and shared + " updated" in printed
+    assert printed.count("CT tf") == 1
+    broken = panel + "\n[SECTION_ERROR: feed]"
+    assert focus._panel_view(broken) == broken
+
+
+def test_extras_reads_each_pair_once_and_preserves_errors(monkeypatch, capsys):
+    reads = []
+
+    def read(name, symbol, side):
+        reads.append((name, symbol, side))
+        if side == "SHORT":
+            raise TimeoutError
+        evidence = {
+            "book": {"obi20": 0.12},
+            "profile": {"state": "inside"},
+            "frames": {"15m": {"close_ms": 8, "bars": [{"body": i} for i in range(4)]}},
+        }
+        return {
+            "market": {symbol: {"observed_ms": 9, "evidence": evidence}},
+            "as_of_ms": 10,
+            "active": [],
+            "learning": {},
+            "cases": {"wins": [], "losses": []},
+        }
+
+    monkeypatch.setattr(focus, "_read", read)
+    monkeypatch.setattr(focus, "_deep", lambda *args: pytest.fail("panel repeated"))
+    long = ("BTCUSDT", "LONG")
+    data = focus.extras(long, long, ("BTCUSDT", "SHORT"))
+    assert len(reads) == 2
+    first, second = capsys.readouterr().out.splitlines()
+    assert first.startswith("LA-EXTRA/1 ") and "TimeoutError" in second
+    row = json.loads(first.split(" ", 1)[1])
+    assert row["pair"] == "BTCUSDT LONG" and row["observed_ms"] == 9
+    assert row["book"]["obi20"] == 0.12 and row["options"] is None
+    assert row["bars"]["15m"]["last3"]["rows"] == [[1], [2], [3]]
+    assert len(data["BTCUSDT LONG"]["market"]["evidence"]["frames"]["15m"]["bars"]) == 4
