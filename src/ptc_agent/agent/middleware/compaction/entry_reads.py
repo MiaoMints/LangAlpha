@@ -230,6 +230,25 @@ def _comparison_view(payload, seen, location):
     return result if len(result) < len(payload) else payload
 
 
+def _pack_history(parent, key):
+    """Share field names only for uniform historical rows, preserving nulls."""
+    if not isinstance(parent, dict):
+        return False
+    rows = parent.get(key)
+    if not isinstance(rows, list) or len(rows) < 2 or not isinstance(rows[0], dict):
+        return False
+    columns = list(rows[0])
+    if not columns or any(
+        not isinstance(row, dict) or list(row) != columns for row in rows
+    ):
+        return False
+    table = {"columns": columns, "rows": [list(row.values()) for row in rows]}
+    if len(json.dumps(table)) >= len(json.dumps(rows)):
+        return False
+    parent[key] = table
+    return True
+
+
 def _project_line(line, seen, location):
     """Refer only to exact, visible earlier values. Never infer freshness."""
     if line.startswith("LA-COMPARE/1 {"):
@@ -300,6 +319,12 @@ def _project_line(line, seen, location):
                 changed |= packed is not market[key]
                 market[key] = packed
     if prefix == "LA-READ/2":
+        plans = data.get("plans")
+        learning = plans.get("learning") if isinstance(plans, dict) else None
+        if isinstance(learning, dict):
+            changed |= _pack_history(learning, "latest")
+            for field in ("filter_review_24h", "recent_disputes"):
+                changed |= _pack_history(learning.get("quality"), field)
         for parent, key in (
             ("history", "items"),
             ("plans", "active"),

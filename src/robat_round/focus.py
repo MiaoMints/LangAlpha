@@ -124,20 +124,22 @@ def compact(snapshot):
     return result
 
 
+_STATE_KEYS = (
+    "plans",
+    "positions",
+    "orders",
+    "risk",
+    "invalidate",
+    "decision",
+    "wait",
+    "pending",
+)
+
+
 def state_line(state):
     """Format the journal handoff at write time, without modifying any files."""
-    required = {
-        "plans",
-        "positions",
-        "orders",
-        "risk",
-        "invalidate",
-        "decision",
-        "wait",
-        "pending",
-    }
-    if not isinstance(state, dict) or not required.issubset(state):
-        raise ValueError("incomplete handoff")
+    if not isinstance(state, dict) or not set(_STATE_KEYS).issubset(state):
+        raise ValueError("incomplete handoff: require " + ", ".join(_STATE_KEYS))
     record = {**state, "at": datetime.now(SHANGHAI).isoformat(timespec="seconds")}
     return "LA_STATE " + json.dumps(
         record, ensure_ascii=False, separators=(",", ":"), allow_nan=False
@@ -221,14 +223,14 @@ def append_round(started_ms, lines, state, *, managed=False):
 
 def bars(symbol, interval, limit=20):
     """Return the actual closed rows, not the paged envelope or a live quote."""
-    if symbol not in SYMBOLS or not 3 <= limit <= 300:
-        raise ValueError("invalid bars request")
+    if symbol not in SYMBOLS or type(limit) is not int or not 1 <= limit <= 300:
+        raise ValueError("expected a tracked symbol and 1-300 closed bars")
     interval = interval.lower()
     data = _read(
         "get_symbol_bars",
         symbol=symbol,
         interval=interval,
-        limit=limit,
+        limit=max(3, limit),
         account_key="primary",
     )
     rows = data.get("bars")
@@ -247,7 +249,57 @@ def bars(symbol, interval, limit=20):
         if type(end) is not int or not last < end < now:
             raise ValueError("invalid bar sequence")
         last = end
-    return rows
+    return [_Bar(row) for row in (rows[-limit:] if limit < 3 else rows)]
+
+
+class _Bar(dict):
+    """Support OHLC shorthand without duplicating price columns in JSON."""
+
+    def __missing__(self, key):
+        if key in ("open", "high", "low", "close"):
+            return self[key + "_price"]
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def candles(*requests, emit=True):
+    """Read each requested closed series once, keeping the longest requested tail."""
+    limits = {}
+    for symbol, interval, count in requests:
+        if (
+            symbol not in SYMBOLS
+            or not isinstance(interval, str)
+            or not interval
+            or type(count) is not int
+            or not 1 <= count <= 300
+        ):
+            raise ValueError(
+                "expected (symbol, interval, count) with 1-300 closed bars"
+            )
+        key = (symbol, interval.lower())
+        limits[key] = max(count, limits.get(key, 0))
+    if not limits:
+        raise ValueError("specify at least one series")
+    series = {}
+    errors = {}
+    for (symbol, interval), count in limits.items():
+        key = f"{symbol} {interval}"
+        try:
+            rows = bars(symbol, interval, count)
+            series[key] = _table(rows)
+            if len(rows) < count:
+                errors[key] = f"short history: {len(rows)}/{count}"
+        except Exception as exc:  # noqa: BLE001 - keep other reads and flag each gap
+            errors[key] = type(exc).__name__
+    result = {"series": series, "errors": errors}
+    if emit:
+        _emit("LA-BARS/1", result)
+    return result
 
 
 def refresh(*sources, emit=False):
@@ -307,7 +359,16 @@ def journal(*, emit=True):
 def overview(*, emit=True):
     snapshot = compact(collect("entry"))
     if emit:
-        _emit("LA-READ/2", snapshot)
+        display = dict(snapshot)
+        if snapshot.get("started_ms"):
+            display["journal_usage"] = (
+                "After checks and separate records: from robat_round.focus import append_round; "
+                f"print(append_round({snapshot['started_ms']}, lines, state, managed=False)). "
+                "lines: 1-14 single-line strings (1-39 with managed=True for action/management). "
+                "state dict keys: " + ", ".join(_STATE_KEYS) + ". "
+                "LA_STATE/time added automatically. verified/already_saved confirms readback."
+            )
+        _emit("LA-READ/2", display)
     return snapshot
 
 
@@ -506,18 +567,45 @@ def _comparison(screens):
     return {"candidates": _table(summaries), "frames": _table(frames)}
 
 
+def _candidate_pairs(args):
+    """Validate all explicit directions before starting any read or detail panel."""
+    if len(args) == 1 and isinstance(args[0], (list, tuple)):
+        args = args[0]
+    if len(args) == 2 and args[0] in SYMBOLS:
+        args = (args,)
+    pairs = []
+    for item in args:
+        if isinstance(item, str):
+            item = item.split()
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or item[0] not in SYMBOLS
+            or item[1] not in ("LONG", "SHORT")
+        ):
+            raise ValueError("expected ('BTCUSDT', 'LONG') or 'BTCUSDT SHORT' per pair")
+        pairs.append(tuple(item))
+    return list(dict.fromkeys(pairs))
+
+
+class _Candidates(dict):
+    """Allow the batch lookup spelling without adding a recursive JSON key."""
+
+    def __missing__(self, key):
+        if key == "candidates":
+            return self
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        return self if key == "candidates" else super().get(key, default)
+
+
 def candidates(*pairs, emit=True, grouped=False):
     """Print a comparison and return full results keyed by 'SYMBOL SIDE'."""
-    if len(pairs) == 1 and (not pairs[0] or isinstance(pairs[0][0], (list, tuple))):
-        pairs = pairs[0]
-    results = {}
+    results = _Candidates()
     screens = {}
-    for symbol, side in pairs:
-        if symbol not in SYMBOLS or side not in ("LONG", "SHORT"):
-            raise ValueError("unknown candidate")
+    for symbol, side in _candidate_pairs(pairs):
         key = symbol + " " + side
-        if key in results:
-            continue
         try:
             data = _read("review_entry_plans", symbol=symbol, side=side)
             results[key] = detail(data, symbol)
@@ -744,10 +832,8 @@ def _pending_checks(candidates, orders):
 
 def batch(*pairs, sources=(), deep=True, emit=True, supplement=False):
     """Compare selected sides alongside one detail panel and a fresh account read."""
-    pairs = list(dict.fromkeys((symbol, side) for symbol, side in pairs))
-    if not pairs or any(
-        s not in SYMBOLS or d not in ("LONG", "SHORT") for s, d in pairs
-    ):
+    pairs = _candidate_pairs(pairs)
+    if not pairs:
         raise ValueError("expected (symbol, side) pairs")
     symbols = list(dict.fromkeys(s for s, _ in pairs))
     result = {"started_ms": _now(), "errors": {}}
@@ -810,7 +896,7 @@ def batch(*pairs, sources=(), deep=True, emit=True, supplement=False):
             "FULL result: detail=str (already printed), candidates['SYMBOL SIDE']="
             "{market:{evidence:{frames,book,profile,options}},cases:{wins,losses},decisions,active,learning}. "
             f"Cases and decisions.cases are columns/rows or []. {hint} "
-            "Journal: from robat_round.focus import append_round; print(append_round(overview_started_ms, lines, state_dict, managed=False)) "
-            "calls state_line and verifies the append. Use Python None/True/False."
+            "Use r['live'] for requested sources; orders is a list, positions['positions'] a list. "
+            "Recheck changes, stale data and live execution separately."
         )
     return result

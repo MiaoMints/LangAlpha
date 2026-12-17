@@ -26,6 +26,126 @@ def test_entry_rules_fit_real_chat_request():
     assert "supplement=True" in request.surface_rules
     assert "list_open_orders rejects trader_id" in request.surface_rules
     assert "[ROBAT-REVIEWED-MEMORY]" in request.surface_rules
+    assert "get_desk_news and get_quote" in request.surface_rules
+    assert "candles((symbol" in request.surface_rules
+
+
+def test_entry_pair_spellings_share_one_read(monkeypatch):
+    calls = []
+
+    def read(name, symbol, side):
+        calls.append((symbol, side))
+        return {
+            "as_of_ms": 123,
+            "market": {symbol: {"observed_ms": 100}},
+            "active": [],
+            "learning": {},
+            "cases": {"wins": [], "losses": []},
+        }
+
+    monkeypatch.setattr(focus, "_read", read)
+    pair = ("LTCUSDT", "SHORT")
+    result = focus.candidates("LTCUSDT SHORT", pair, emit=False)
+    assert result["candidates"]["LTCUSDT SHORT"]["market"]["observed_ms"] == 100
+    assert result.get("candidates") is result and calls == [pair]
+    assert list(json.loads(json.dumps(result))) == ["LTCUSDT SHORT"]
+    assert focus.candidates(*pair, emit=False) == result
+    batch = focus.batch([pair, "LTCUSDT SHORT", "LTCUSDT LONG"], deep=False, emit=False)
+    assert list(batch["candidates"]) == ["LTCUSDT SHORT", "LTCUSDT LONG"]
+    assert calls == [pair, pair, pair, ("LTCUSDT", "LONG")]
+    for bad in ("LTCUSDT", "LTCUSDT SELL", "LTCUSDT SHORT extra", {}):
+        with pytest.raises(ValueError):
+            focus.candidates(pair, bad)
+    assert len(calls) == 4
+
+
+def test_entry_closed_bar_aliases_and_short_tail(monkeypatch):
+    calls = []
+    rows = [
+        {
+            "open_price": i,
+            "high_price": i + 2,
+            "low_price": i - 1,
+            "close_price": i + 1,
+            "close_time": i,
+        }
+        for i in range(1, 4)
+    ]
+
+    def read(name, symbol, interval, limit, account_key):
+        assert name == "get_symbol_bars" and account_key == "primary"
+        calls.append((interval, limit))
+        if interval == "1h":
+            raise TimeoutError
+        return {
+            "symbol": symbol,
+            "interval": interval,
+            "bars": rows,
+            "count": len(rows),
+        }
+
+    monkeypatch.setattr(focus, "_read", read)
+    symbol = "AAVEUSDT"
+    latest = focus.bars(symbol, "5m", 1)
+    assert latest == rows[-1:] and latest[0]["close"] == 4
+    assert [latest[0].get(k) for k in ("open", "high", "low", "close")] == [3, 5, 2, 4]
+    assert (
+        latest[0].get("bid") is None
+        and "close" not in json.loads(json.dumps(latest))[0]
+    )
+    series = focus.candles(
+        (symbol, "5m", 1), (symbol, "5m", 2), (symbol, "1h", 4), (symbol, "15m", 5)
+    )
+    assert calls == [("5m", 3), ("5m", 3), ("1h", 4), ("15m", 5)]
+    assert series["series"]["AAVEUSDT 5m"]["rows"] == [
+        list(r.values()) for r in rows[-2:]
+    ]
+    assert series["errors"] == {
+        "AAVEUSDT 1h": "TimeoutError",
+        "AAVEUSDT 15m": "short history: 3/5",
+    }
+    rows[0]["close_time"] = 10**15
+    with pytest.raises(ValueError, match="sequence"):
+        focus.bars(symbol, "5m", 1)
+
+
+def test_entry_overview_includes_journal_contract(monkeypatch, capsys):
+    snapshot = {"started_ms": 12345, "market": {}, "errors": {}}
+    monkeypatch.setattr(focus, "collect", lambda mode: snapshot)
+    assert focus.overview() == snapshot
+    usage = json.loads(capsys.readouterr().out.split(" ", 1)[1])["journal_usage"]
+    assert "append_round(12345," in usage and "managed=True" in usage
+    assert (
+        "plans, positions, orders, risk, invalidate, decision, wait, pending" in usage
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_uniform_history_only(middleware):
+    rows = [
+        {"lot_id": i, "realized_r": None, "hypothetical": {"state": "unverified"}}
+        for i in range(3)
+    ]
+    learning = {
+        "latest": rows,
+        "quality": {"recent_disputes": [{"id": 1}, {"id": 2, "basis": None}]},
+    }
+    data = {
+        "sampled_ms": {"plans": 2},
+        "finished_ms": 3,
+        "plans": {"learning": learning},
+        "errors": {},
+    }
+    messages = _read_messages("LA-READ/2 " + json.dumps(data))
+    result = (await middleware.view(messages, {}))[-1].content
+    projected = json.loads(result.split("LA-READ/2 ")[1])["plans"]["learning"]
+    table = projected["latest"]
+    assert [
+        dict(zip(table["columns"], row, strict=True)) for row in table["rows"]
+    ] == rows
+    assert projected["quality"] == learning["quality"]
+    messages[-1].content += '\nLA-LIVE/1 {"errors":{"orders":"TimeoutError"}}'
+    assert await middleware.view(messages, {}) == messages
 
 
 @pytest.fixture
