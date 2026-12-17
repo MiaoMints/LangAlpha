@@ -247,6 +247,54 @@ def _memory(folder, today, *, review=False):
     return {"previous_only": None}
 
 
+def _patrol_memory(today):
+    """Return a compact watch handoff without replaying the watch notebook."""
+    folder = Path("hourly_watch")
+    result = {"folder": str(folder), "files": {}, "errors": {}}
+    state_path = folder / ".state.json"
+    try:
+        value = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("state shape")
+        state = {}
+        for key in (
+            "last_check",
+            "seen_fill_ids",
+            "seen_closed_ids",
+            "seen_alert_ids",
+            "order_modifications",
+        ):
+            if key not in value:
+                continue
+            item = value[key]
+            if isinstance(item, list):
+                state[key] = {"count": len(item), "tail": item[-5:]}
+            elif isinstance(item, dict):
+                state[key] = {"count": len(item), "keys": list(item)[-5:]}
+            else:
+                state[key] = item
+        result["state"] = state
+        result["files"]["state"] = state_path.stat().st_size
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        result["errors"]["state"] = type(exc).__name__
+    report = folder / f"{today}.md"
+    try:
+        lines = [
+            line.strip()
+            for line in report.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        result["files"]["today"] = {
+            "name": report.name,
+            "bytes": report.stat().st_size,
+            "lines": len(lines),
+        }
+        result["today_tail"] = lines[-8:]
+    except OSError as exc:
+        result["errors"]["today"] = type(exc).__name__
+    return result
+
+
 def _entry_memory(memory):
     """Carry only outstanding checks, never the old decision or its rationale."""
     prior = memory.get("previous_only")
@@ -404,15 +452,19 @@ def collect(mode="entry"):
                 result["active"] = _table(
                     [{k: r.get(k) for k in fields.split()} for r in result["active"]]
                 )
+            result["watch"] = sample(
+                "watch",
+                lambda: _patrol_memory(today),
+            )
         else:
             folder = Path("auto_entry")
             result["memory"] = sample(
                 "memory",
                 lambda: _memory(
-                    folder / "reviews" if mode == "review" else folder,
+                    folder / "reviews",
                     today,
-                    review=mode == "review",
-                ),
+                    review=True,
+                )
             )
             if result["closed"] is not None:
                 result["closed"] = sample(

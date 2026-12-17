@@ -326,7 +326,9 @@ async def _after_settling(
         try:
             from src.server.services.automation_executor import prune_superseded_threads
 
-            await prune_superseded_threads(automation)
+            await prune_superseded_threads(
+                automation, after_success=outcome is Outcome.COMPLETED
+            )
         except Exception as e:
             logger.warning(
                 f"[AUTOMATION_SETTLE] Superseded-thread prune failed: "

@@ -148,6 +148,55 @@ def test_entry_collect_keeps_every_symbol_and_exposes_missing_reads(
     assert "active" in patrol["errors"] and patrol["positions"] is None
 
 
+def test_patrol_collect_keeps_watch_handoff_compact(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    watch = tmp_path / "hourly_watch"
+    watch.mkdir()
+    (watch / ".state.json").write_text(
+        json.dumps(
+            {
+                "last_check": "2026-12-18T01:00:00+08:00",
+                "seen_fill_ids": ["a", "b"],
+                "seen_alert_ids": ["c"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (watch / f"{date.today()}.md").write_text(
+        "hold BTCUSDT\nkeep existing stop\n", encoding="utf-8"
+    )
+    page = {"items": [], "total_count": 0, "total_pages": 1, "page": 1}
+    active = [
+        {
+            "trader_id": "Other",
+            "account_key": "primary",
+            "symbol": "BTCUSDT",
+            "side": "LONG",
+        }
+    ]
+
+    def read(name, **kwargs):
+        if name == "get_risk_view":
+            return {"trading_halted": False}
+        if name == "list_open_orders":
+            return page
+        if name == "list_active_positions":
+            return {"items": active, **{k: v for k, v in page.items() if k != "items"}}
+        if name == "get_trader_open_positions":
+            return {"positions": active}
+        raise AssertionError(name)
+
+    monkeypatch.setattr(batch, "_read", read)
+    result = batch.collect("patrol")
+
+    assert "memory" not in result
+    assert result["watch"]["state"]["seen_fill_ids"] == {
+        "count": 2,
+        "tail": ["a", "b"],
+    }
+    assert result["watch"]["today_tail"] == ["hold BTCUSDT", "keep existing stop"]
+
+
 def test_market_statistics_require_closed_contiguous_bars():
     hour = 3_600_000
     stamp = 600 * hour

@@ -19,6 +19,7 @@ from src.server.services import automation_settlement as settlement_mod
 from src.server.services.automation_executor import (
     AutomationExecutor,
     _active_prune_busy,
+    _prune_on_success_only,
     _should_prune_previous_threads,
     prune_superseded_threads,
 )
@@ -56,6 +57,37 @@ def test_should_prune_only_for_opted_in_new():
     ) is False
     assert _should_prune_previous_threads(_automation(metadata={})) is False
     assert _should_prune_previous_threads(_automation(metadata=None)) is False
+
+
+def test_success_only_pruning_is_opt_in():
+    review = _automation(
+        metadata={"prune_previous_threads": True, "prune_on_success": True}
+    )
+    assert _should_prune_previous_threads(review) is True
+    assert _prune_on_success_only(review) is True
+    assert _prune_on_success_only(_automation()) is False
+
+
+@pytest.mark.asyncio
+async def test_success_only_pruning_waits_for_completed_settlement():
+    fake_executor = MagicMock()
+    fake_executor._prune_finished_threads = AsyncMock(return_value=1)
+    review = _automation(
+        metadata={"prune_previous_threads": True, "prune_on_success": True}
+    )
+    with (
+        patch.object(
+            ex_mod,
+            "_latest_automation_thread_id",
+            new=AsyncMock(return_value="latest"),
+        ),
+        patch.object(
+            ex_mod.AutomationExecutor, "get_instance", return_value=fake_executor
+        ),
+    ):
+        assert await prune_superseded_threads(review) == []
+        assert await prune_superseded_threads(review, after_success=True) == ["latest"]
+    fake_executor._prune_finished_threads.assert_awaited_once()
 
 
 @pytest.mark.asyncio

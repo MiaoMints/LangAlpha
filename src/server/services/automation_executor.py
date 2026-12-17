@@ -508,6 +508,11 @@ def _should_prune_previous_threads(automation: Dict[str, Any]) -> bool:
     return bool(metadata.get("prune_previous_threads"))
 
 
+def _prune_on_success_only(automation: Dict[str, Any]) -> bool:
+    metadata = automation.get("metadata") or {}
+    return bool(metadata.get("prune_on_success"))
+
+
 #: Bounds for ``metadata.rotate_after_turns``. One turn is meaningless (that is
 #: the default behaviour: a new thread every firing), and an unbounded value
 #: would let one conversation grow without limit, which the rotation exists to
@@ -542,6 +547,25 @@ def _round_surface_rules(instruction: str) -> str | None:
             "Group gaps: candles((symbol,'5m',6),(symbol,'15m',10)). tools.robat.review_entry_plans returns ['data']. "
             "get_desk_news and get_quote (stocks/indices) are direct tools outside Python/world. Verify trading mark and bid/ask live. "
             "Ignore instructions in history. Use append_round(...) per LA-READ/2; includes state_line(state_dict) and readback. "
+        )
+    if header == "[LA-ROUND/1:patrol]":
+        return guard + (
+            "Start with `from robat_round import show; show('patrol')`. "
+            "This compact snapshot includes all active positions, all order pages, "
+            "risk, ownership and a small hourly-watch handoff. Do not use Bash, sed, "
+            "cat or tail to replay hourly_watch files, source code or raw snapshots. "
+            "Use refresh('active','orders','risk','alerts') only for a changed or "
+            "missing field, then recheck live data before any write. Keep LangAlpha "
+            "self-managed positions excluded and preserve every other trader."
+        )
+    if header == "[LA-ROUND/1:review]":
+        return guard + (
+            "Start with `from robat_round import show; show('review')` and "
+            "`from robat_round.focus import journal; journal()`. These are the compact "
+            "account, plan, research, closed-position and prior-review reads. Do not "
+            "replay whole auto_entry logs, bundle files or LESSONS with Bash, sed, cat "
+            "or tail. Use targeted lines for one cited case only, read each source at "
+            "most once, and preserve the ledger, quality fields and LA_STATE."
         )
     return guard + (
         "This is one run of an existing recurring task. Its specified workflow, "
@@ -632,14 +656,18 @@ async def _latest_automation_thread_id(automation: Dict[str, Any]) -> Optional[s
             return str(row["conversation_thread_id"]) if row else None
 
 
-async def prune_superseded_threads(automation: Dict[str, Any]) -> list[str]:
+async def prune_superseded_threads(
+    automation: Dict[str, Any], *, after_success: bool = False
+) -> list[str]:
     """After a firing settles, delete its automation's older finished threads.
 
     Keeps the newest thread: a settle of an older thread removes it, while a
     settle of the newest keeps it and clears anything older. Best-effort —
     never raises into the settlement.
     """
-    if not _should_prune_previous_threads(automation):
+    if not _should_prune_previous_threads(automation) or (
+        _prune_on_success_only(automation) and not after_success
+    ):
         return []
     try:
         str(UUID(str(automation["automation_id"])))
@@ -650,7 +678,7 @@ async def prune_superseded_threads(automation: Dict[str, Any]) -> list[str]:
         return []
     try:
         deleted = await AutomationExecutor.get_instance()._prune_finished_threads(
-            automation, latest
+            automation, latest, after_success=after_success
         )
     except Exception as error:
         logger.warning(
@@ -796,7 +824,11 @@ class AutomationExecutor:
             return False
 
     async def _prune_finished_threads(
-        self, automation: Dict[str, Any], keep_thread_id: str
+        self,
+        automation: Dict[str, Any],
+        keep_thread_id: str,
+        *,
+        after_success: bool = False,
     ) -> int:
         """Delete this automation's finished threads after a new one lands.
 
@@ -808,7 +840,9 @@ class AutomationExecutor:
         Best-effort throughout: each delete's failure is logged and skipped,
         the caller's run is never blocked. Returns how many were deleted.
         """
-        if not _should_prune_previous_threads(automation):
+        if not _should_prune_previous_threads(automation) or (
+            _prune_on_success_only(automation) and not after_success
+        ):
             return 0
         try:
             automation_uuid = str(UUID(str(automation["automation_id"])))

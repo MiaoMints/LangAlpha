@@ -193,7 +193,14 @@ async def test_round_bookkeeping_only_applies_to_opted_in_firings():
             parse_surface("web"), request.origin.type, False, request.surface_rules
         )
         assert "An automation" in rendered
-        assert ("Skip UpdatePlan" in rendered) == (header != "other")
+        if header == "patrol":
+            assert "show('patrol')" in request.surface_rules
+            assert "Do not use Bash" in request.surface_rules
+        elif header == "review":
+            assert "show('review')" in request.surface_rules
+            assert "Do not replay whole auto_entry logs" in request.surface_rules
+        else:
+            assert ("Skip UpdatePlan" in rendered) == (header != "other")
     assert executor_mod._round_surface_rules("[LA-ROUND/1:entry]\nunfinished") is None
 
 
