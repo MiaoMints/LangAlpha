@@ -20,6 +20,7 @@ def test_entry_rules_fit_real_chat_request():
         messages=[ChatMessage(role="user", content=TASK)],
         surface_rules=_round_surface_rules(TASK),
     )
+    assert "Each ExecuteCode starts fresh" in request.surface_rules
     assert "batch(*pairs" in request.surface_rules
     assert "LA-COMPARE/1" in request.surface_rules
     assert "supplement=True" in request.surface_rules
@@ -662,6 +663,20 @@ async def test_entry_panel_archives_only_the_panel_and_fails_open():
         broken = msg.model_copy(update={"content": msg.content.replace(before, after)})
         assert await run(broken) is broken
     backend.awrite.assert_not_awaited()
+    for note in ("no SECTION_ERROR key", "SECTION_ERROR: None"):
+        diagnostic = msg.model_copy(update={"content": msg.content + "\n" + note})
+        compressed = await run(diagnostic)
+        assert "Full historical panel:" in compressed.content
+        assert compressed.content.endswith(note)
+        failed = diagnostic.model_copy(
+            update={"content": diagnostic.content + "\nSECTION_ERROR: feed"}
+        )
+        assert await run(failed) is failed
+        embedded = msg.model_copy(
+            update={"content": msg.content.replace("  OI: 1200", note)}
+        )
+        assert await run(embedded) is embedded
+    backend.awrite.reset_mock()
     output = await run()
     path = f"thread123/panel-{sha256(panel.encode()).hexdigest()[:24]}.txt"
     backend.awrite.assert_awaited_once_with(path, panel, overwrite=True)
@@ -935,3 +950,37 @@ async def test_case_header_sharing_keeps_directions(middleware):
     assert len(out[2].content) < len(messages[2].content)
     assert '"last3_columns"' in out[4].content and '"inside"' in out[4].content
     assert '"shared_columns"' not in messages[2].content
+
+
+@pytest.mark.asyncio
+async def test_archived_sections_share_only_visible_identical_symbol_data(middleware):
+    def panel(symbol="BTCUSDT", mark=100):
+        return "\n".join(
+            [
+                "Full historical panel: folder/panel-abc.txt. Read by symbol/line",
+                f"=== round_snapshot detail | {symbol} ===",
+                f"=== {symbol} panel === [raw line 2]",
+                "[1. levels]",
+                "resistance 101 " * 20,
+                "support 98 " * 20,
+                "panel-2 [7. SMC, closed]",
+                f"mark={mark} " * 30,
+                "[elapsed] 0.3s",
+                'LA-LIVE/1 {"risk":{"halted":true},"errors":{}}',
+            ]
+        )
+
+    messages = _read_messages(panel(), panel(mark=101), panel("ETHUSDT"), panel())
+    result = await middleware.view(messages, {})
+    assert result[2] == messages[2] and result[6] == messages[6]
+    changed = result[4].content
+    assert "Same displayed BTCUSDT section as call 0" in changed
+    assert "mark=101" in changed and "resistance" not in changed
+    assert '"halted":true' in changed and "panel-2 [7." in changed
+    assert result[8].content.count("as call 0") == 2
+    assert "resistance" in messages[4].content
+    cut = [messages[0], *messages[3:5]]
+    assert await middleware.view(cut, {}) == cut
+    for bad in ("SECTION_ERROR: timeout", "DETAIL_RECHECK", "Traceback"):
+        failed = _read_messages(panel(), panel() + "\n" + bad)
+        assert await middleware.view(failed, {}) == failed

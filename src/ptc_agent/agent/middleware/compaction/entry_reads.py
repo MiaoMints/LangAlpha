@@ -315,6 +315,55 @@ def _project_line(line, seen, location):
     return prefix + " " + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
+_PANEL_HEADER = re.compile(r"^=== ([A-Z0-9]+USDT) .*\[raw line \d+\]$")
+_SECTION = re.compile(r"^(?:panel-\d+ )?\[[0-8]\. ")
+
+
+def _panel_repeats(lines, seen, call_id):
+    """Reference exact visible sections of archived panels within this run only."""
+    if sum(line.startswith("=== round_snapshot ") for line in lines) != 1:
+        return
+    start = next(
+        i for i, line in enumerate(lines) if line.startswith("=== round_snapshot ")
+    )
+    if not start or not lines[start - 1].startswith("Full historical panel: "):
+        return
+    end = next(
+        (i for i in range(start, len(lines)) if lines[i].startswith("[elapsed] ")), None
+    )
+    if end is None:
+        return
+    symbol = None
+    section = None
+    for i in range(start + 1, end + 1):
+        line = lines[i]
+        if (
+            i != end
+            and not line.startswith(("=== ", "= panel-"))
+            and not _SECTION.match(line)
+        ):
+            continue
+        if symbol and section is not None:
+            # Keep headings and line numbers stable, including panel-local references.
+            block = tuple(lines[section:i])
+            if sum(map(len, block[1:])) > 180:
+                key = ("panel-section", symbol, block)
+                source = seen.get(key)
+                if source is None:
+                    seen[key] = call_id
+                elif source != call_id:
+                    lines[section + 1] = (
+                        f"Same displayed {symbol} section as call {source}. "
+                        "See current archive for omitted details."
+                    )
+                    for index in range(section + 2, i):
+                        lines[index] = ""
+        if line.startswith("=== "):
+            match = _PANEL_HEADER.fullmatch(line)
+            symbol = match[1] if match and match[1] in SYMBOLS else None
+        section = i if _SECTION.match(line) else None
+
+
 def complete_read(code, text):
     """Do not transform a partial batch, a write, or a failed live check."""
     if (
@@ -326,12 +375,23 @@ def complete_read(code, text):
             code,
         )
         or any(
-            marker in text
-            for marker in ("SECTION_ERROR", "Traceback", "DETAIL_RECHECK", '"recheck":')
+            marker in text for marker in ("Traceback", "DETAIL_RECHECK", '"recheck":')
         )
     ):
         return False
+    panel_finished = False
     for line in text.splitlines():
+        if line.startswith("=== round_snapshot "):
+            panel_finished = False
+        elif line.startswith("[elapsed] "):
+            panel_finished = True
+        # The caller may print a negative diagnostic after the panel. Never
+        # ignore a marker inside market data, a live result or a mixed line.
+        if "SECTION_ERROR" in line and not (
+            panel_finished
+            and line.strip() in {"no SECTION_ERROR key", "SECTION_ERROR: None"}
+        ):
+            return False
         if line.startswith(("LA-LIVE/1 ", "LA-READ/2 ", "LA-READ/1 ")):
             data = json.loads(line.split(" ", 1)[1])
             if not isinstance(data, dict) or data.get("errors") or data.get("recheck"):
@@ -362,11 +422,13 @@ def entry_view(view, start):
                 call["args"]["code"], text
             ):
                 pending = seen.copy()
+                lines = text.split("\n")
+                _panel_repeats(lines, pending, message.tool_call_id)
                 output = "\n".join(
                     _project_line(
                         line, pending, f"call {message.tool_call_id} line {number}"
                     )
-                    for number, line in enumerate(text.split("\n"), start=1)
+                    for number, line in enumerate(lines, start=1)
                 )
                 seen = pending
             else:

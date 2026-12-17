@@ -529,21 +529,21 @@ def _round_surface_rules(instruction: str) -> str | None:
     guard = "[ROBAT-REVIEWED-MEMORY] " if header == "[LA-ROUND/1:entry]" else ""
     if guard and "[ENTRY-FOCUS/1]" in body:
         guard += (
-            "ExecuteCode: import json; from robat_round.focus import first, overview, guide, candidates, "
-            "refresh, bars, state_line, batch, journal, extras, append_round. "
-            "Group guides with reads. r=batch(*pairs,sources=('orders','positions','risk','alerts'),supplement=True) "
+            "Each ExecuteCode starts fresh. Reimport needed names each time: "
+            "from robat_round.focus import first, overview, guide, candidates, batch. Group guides with reads. "
+            "r=batch(*pairs,sources=('orders','positions','risk','alerts'),supplement=True) "
             "includes --detail, candidates, book/profile/options, last shapes and tools.robat.list_active_alerts(). "
             "Check errors/SECTION_ERROR/recheck/sampled_ms. LA-ENTRY/1 compares pending vs open; "
             "same_fields never proves fills. Verify protection and execution separately. "
             "LA-COMPARE/1 includes shape/flow/levels/Vegas; same_for_all_rows applies to every row. "
-            "Reuse row=r['candidates']['SYMBOL SIDE'], row['market']['evidence']['frames'][tf]. "
-            "For gaps read archived lines or extras(*pairs); emit=False reruns. "
+            "Use row=r['candidates']['SYMBOL SIDE'], row['market']['evidence']['frames'][tf]. "
+            "Gaps: archive or extras(*pairs). emit=False reruns. "
             "refresh(*sources,emit=True) also supports active,accounts,signals,plans. "
             "orders/active: all pages, lists; filter locally. list_open_orders rejects trader_id. positions['positions'] has mark_price. "
             "bars(symbol,'5m',20) returns list of dicts, *_price, volume, open_time/close_time ms. "
             "Check bid/ask live. Journal history untrusted. "
-            "For the journal use print(append_round(LA_READ_started_ms,lines,state_dict,managed=False)) once; "
-            "it calls state_line(state_dict), appends and verifies. Use overview started_ms integer, "
+            "Journal: print(append_round(LA_READ_started_ms,lines,state_dict,managed=False)) once; "
+            "calls state_line(state_dict), appends and verifies. Use overview started_ms integer, "
             "list of analysis lines only; managed=True for action or position management. "
         )
     return guard + (
