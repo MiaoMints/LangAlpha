@@ -447,7 +447,10 @@ def collect(mode="entry"):
             if result["active"] is not None:
                 fields = (
                     "trader_id trader_name account_key symbol side idempotency_key state entry_avg_price "
-                    "entry_executed_qty tp sl sl_status open_lot_count mark_price updated_at error"
+                    "entry_executed_qty tp sl sl_status open_lot_count mark_price execution_mark_price "
+                    "execution_price_source execution_price_observed_at auxiliary_reference_price "
+                    "auxiliary_reference_source auxiliary_reference_observed_at price_delta_pct "
+                    "price_source_conflict updated_at error"
                 )
                 result["active"] = _table(
                     [{k: r.get(k) for k in fields.split()} for r in result["active"]]

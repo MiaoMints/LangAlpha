@@ -556,7 +556,13 @@ def _round_surface_rules(instruction: str) -> str | None:
             "cat or tail to replay hourly_watch files, source code or raw snapshots. "
             "Use refresh('active','orders','risk','alerts') only for a changed or "
             "missing field, then recheck live data before any write. Keep LangAlpha "
-            "self-managed positions excluded and preserve every other trader."
+            "self-managed positions excluded and preserve every other trader. "
+            "For each managed position, treat execution_mark_price from the account "
+            "position-risk snapshot as authoritative for an action. auxiliary_reference_price "
+            "is a comparison aid only and must never replace it. Check the observed "
+            "timestamps and price_delta_pct. When price_source_conflict is true, "
+            "explicitly decide whether to protect, reduce, exit or wait for a fresh "
+            "recheck, then verify the live position and order result before finishing."
         )
     if header == "[LA-ROUND/1:review]":
         return guard + (

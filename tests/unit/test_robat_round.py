@@ -140,7 +140,30 @@ def test_entry_collect_keeps_every_symbol_and_exposes_missing_reads(
     failed = batch.collect()
     assert "market" in failed["errors"] and len(failed["market"]["missing"]) == 17
     assert failed["market"]["sentinel"] == data["review_entry_plans"]["market"]
-    data["list_active_positions"] = page
+    active_page = {
+        "items": [
+            {
+                "trader_id": "Other",
+                "account_key": "primary",
+                "symbol": "BTCUSDT",
+                "side": "LONG",
+                "idempotency_key": "trade-1",
+                "mark_price": 100.0,
+                "execution_mark_price": 100.0,
+                "execution_price_source": "account_position_risk.markPrice",
+                "execution_price_observed_at": "2026-12-18T01:00:00.000Z",
+                "auxiliary_reference_price": 100.2,
+                "auxiliary_reference_source": "account_current_price",
+                "auxiliary_reference_observed_at": "2026-12-18T01:00:00.100Z",
+                "price_delta_pct": 0.2,
+                "price_source_conflict": True,
+            }
+        ],
+        "total_count": 1,
+        "total_pages": 1,
+        "page": 1,
+    }
+    data["list_active_positions"] = active_page
     patrol = batch.collect("patrol")
     assert not patrol["errors"] and "memory" not in patrol and "plans" not in patrol
     del data["list_active_positions"]
@@ -172,6 +195,16 @@ def test_patrol_collect_keeps_watch_handoff_compact(monkeypatch, tmp_path):
             "account_key": "primary",
             "symbol": "BTCUSDT",
             "side": "LONG",
+            "idempotency_key": "trade-1",
+            "mark_price": 100.0,
+            "execution_mark_price": 100.0,
+            "execution_price_source": "account_position_risk.markPrice",
+            "execution_price_observed_at": "2026-12-18T01:00:00.000Z",
+            "auxiliary_reference_price": 100.2,
+            "auxiliary_reference_source": "account_current_price",
+            "auxiliary_reference_observed_at": "2026-12-18T01:00:00.100Z",
+            "price_delta_pct": 0.2,
+            "price_source_conflict": True,
         }
     ]
 
@@ -181,7 +214,7 @@ def test_patrol_collect_keeps_watch_handoff_compact(monkeypatch, tmp_path):
         if name == "list_open_orders":
             return page
         if name == "list_active_positions":
-            return {"items": active, **{k: v for k, v in page.items() if k != "items"}}
+            return {"items": active, "total_count": 1, "total_pages": 1, "page": 1}
         if name == "get_trader_open_positions":
             return {"positions": active}
         raise AssertionError(name)
@@ -190,6 +223,19 @@ def test_patrol_collect_keeps_watch_handoff_compact(monkeypatch, tmp_path):
     result = batch.collect("patrol")
 
     assert "memory" not in result
+    assert {
+        "execution_mark_price",
+        "execution_price_source",
+        "execution_price_observed_at",
+        "auxiliary_reference_price",
+        "auxiliary_reference_source",
+        "auxiliary_reference_observed_at",
+        "price_delta_pct",
+        "price_source_conflict",
+    } <= set(result["active"]["columns"])
+    row = dict(zip(result["active"]["columns"], result["active"]["rows"][0], strict=True))
+    assert row["execution_mark_price"] == 100.0
+    assert row["price_source_conflict"] is True
     assert result["watch"]["state"]["seen_fill_ids"] == {
         "count": 2,
         "tail": ["a", "b"],
