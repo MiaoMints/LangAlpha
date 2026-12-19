@@ -232,8 +232,8 @@ def _copy_xattrs(src, dst):
 
 
 def _same_version(a, b):
-    return (a.st_ino, a.st_size, a.st_mtime_ns, a.st_ctime_ns) == (
-        b.st_ino, b.st_size, b.st_mtime_ns, b.st_ctime_ns
+    return (a.st_ino, a.st_size, a.st_mtime_ns, a.st_ctime_ns, stat.S_IMODE(a.st_mode)) == (
+        b.st_ino, b.st_size, b.st_mtime_ns, b.st_ctime_ns, stat.S_IMODE(b.st_mode)
     )
 
 

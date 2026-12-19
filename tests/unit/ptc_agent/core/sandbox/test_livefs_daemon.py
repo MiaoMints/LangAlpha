@@ -949,6 +949,8 @@ def test_root_lays_the_links_as_the_folders_owner(box, monkeypatch):
         daemon, "link", lambda value, target, copied, keep: made.append(list(calls))
     )
     owner = box.root.stat()
+    if owner.st_uid == 0:
+        pytest.skip("requires a non-root-owned sandbox root")
 
     _link(box, ("user", ".agents/user"))
 

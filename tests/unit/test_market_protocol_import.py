@@ -7,11 +7,23 @@ protocol other services never see.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
-
-import market_protocol
+import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PACKAGE_ROOT = (REPO_ROOT / "libs" / "market-protocol").resolve()
+for module_name in list(sys.modules):
+    if module_name == "market_protocol" or module_name.startswith("market_protocol."):
+        del sys.modules[module_name]
+sys.path[:] = [
+    path
+    for path in sys.path
+    if Path(path or ".").resolve() != PACKAGE_ROOT
+]
+sys.path.insert(0, str(PACKAGE_ROOT))
+
+market_protocol = importlib.import_module("market_protocol")
 
 
 def test_market_protocol_is_the_package_not_a_copy_under_src():
