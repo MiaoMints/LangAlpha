@@ -514,6 +514,12 @@ async def claim_due_automations(
                       AND trigger_type <> 'price'
                       AND next_run_at IS NOT NULL
                       AND next_run_at <= %s
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM automation_executions active_execution
+                          WHERE active_execution.automation_id = automations.automation_id
+                            AND active_execution.status IN {UNSETTLED_STATUSES}
+                      )
                     ORDER BY next_run_at ASC
                     LIMIT %s
                     FOR UPDATE SKIP LOCKED

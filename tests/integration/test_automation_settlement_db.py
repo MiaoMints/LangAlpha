@@ -231,6 +231,42 @@ class TestSettleExecution:
         auto = await get_automation(aid, seed_user["user_id"])
         assert auto["status"] == "completed"
 
+    async def test_due_schedule_waits_without_creating_a_duplicate_execution(
+        self, seed_user, patched_get_db_connection
+    ):
+        """A dynamic firing already in flight coalesces the fixed schedule.
+
+        The due timestamp stays in place, so the scheduler can claim the next
+        run after the active firing settles instead of creating an interrupted
+        duplicate now.
+        """
+        from src.server.database.automation import (
+            claim_due_automations,
+            create_automation,
+            get_automation,
+        )
+        from src.server.database.automation_executions import create_execution
+
+        past = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        auto = await create_automation(
+            user_id=seed_user["user_id"],
+            name="Overlap guard",
+            trigger_type="cron",
+            instruction="run me",
+            cron_expression="0 * * * *",
+            next_run_at=past,
+        )
+        active_id = await create_execution(
+            str(auto["automation_id"]), datetime.now(timezone.utc), "dynamic"
+        )
+
+        claimed = await claim_due_automations(datetime.now(timezone.utc), "scheduler")
+
+        assert claimed == []
+        current = await get_automation(str(auto["automation_id"]), seed_user["user_id"])
+        assert current["next_run_at"] == past
+        assert current["last_execution"]["automation_execution_id"] == active_id
+
     async def test_a_price_close_waits_for_its_executing_status(
         self, seed_user, patched_get_db_connection
     ):

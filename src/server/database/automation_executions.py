@@ -507,6 +507,30 @@ async def get_active_execution(
             return dict(row) if row else None
 
 
+async def get_unsettled_execution(automation_id: str) -> Optional[Dict[str, Any]]:
+    """Return the newest pending, waiting, or running firing for an automation.
+
+    Trigger callers use this before creating an event-driven firing. A fixed
+    schedule and a dynamic wake-up represent the same work for a recurring
+    automation, so the second signal can be coalesced without adding a row that
+    later waits and is marked ``interrupted``.
+    """
+    async with get_db_connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(f"""
+                SELECT automation_execution_id, automation_id, status,
+                       conversation_thread_id, conversation_response_id,
+                       scheduled_at, created_at
+                FROM automation_executions
+                WHERE automation_id = %s
+                  AND status IN {UNSETTLED_STATUSES}
+                ORDER BY created_at DESC, automation_execution_id DESC
+                LIMIT 1
+            """, (automation_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
 async def try_admit_prune_execution(
     automation_id: str,
     execution_id: str,

@@ -697,6 +697,28 @@ async def trigger_automation(
         )
 
     scheduler = AutomationScheduler.get_instance()
+    metadata = current.get("metadata") or {}
+    coalesce = (
+        current.get("thread_strategy") == "new"
+        and bool(metadata.get("prune_previous_threads"))
+    )
+    if coalesce:
+        active = await exec_db.get_unsettled_execution(automation_id)
+        if active is not None:
+            existing_id = str(active["automation_execution_id"])
+            logger.info(
+                "[AUTOMATION] Coalesced overlapping trigger: "
+                "automation_id=%s execution_id=%s active_status=%s",
+                automation_id,
+                existing_id,
+                active.get("status"),
+            )
+            return {
+                "execution_id": existing_id,
+                "automation_id": automation_id,
+                "status": "coalesced",
+                "coalesced": True,
+            }
     execution_id = await exec_db.create_execution(
         automation_id=automation_id,
         scheduled_at=datetime.now(timezone.utc),

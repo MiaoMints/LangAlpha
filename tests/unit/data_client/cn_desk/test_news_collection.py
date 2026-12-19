@@ -65,7 +65,24 @@ async def test_coindesk_rate_limit_uses_only_attributed_items_and_obeys_retry(ca
         assert rows[0]["source"]["name"] == "CoinDesk"
         assert await desk._coindesk(http) == rows
     assert requests == ["www.coindesk.com", "news.google.com"]
-    client.set.assert_any_await("cndesk:coindesk:poll", True, ttl=1800)
+    client.set.assert_any_await("cndesk:coindesk:poll", True, ttl=3600)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_auth_failures_use_a_long_shared_cooldown(cache, status):
+    client, _ = cache
+    fetch = AsyncMock(
+        side_effect=httpx.HTTPStatusError(
+            "upstream rejected the request",
+            request=httpx.Request("GET", "https://example.test"),
+            response=httpx.Response(status),
+        )
+    )
+
+    assert await desk._snapshot("wublock", fetch) == []
+
+    client.set.assert_awaited_once_with("cndesk:wublock:poll", True, ttl=21600)
 
 
 @pytest.mark.asyncio
@@ -218,4 +235,14 @@ async def test_flash_never_retries_rate_limit_or_renews_stale_cache(cache):
     rows = await desk._snapshot("cls", desk._cls, AsyncMock(get=get))
     assert [r["id"] for r in rows] == ["last"]
     assert get.await_count == 1
-    client.set.assert_awaited_once_with("cndesk:cls:poll", True, ttl=1800)
+    client.set.assert_awaited_once_with("cndesk:cls:poll", True, ttl=3600)
+
+
+@pytest.mark.asyncio
+async def test_timeout_uses_a_long_shared_cooldown(cache):
+    client, _ = cache
+    fetch = AsyncMock(side_effect=TimeoutError("upstream stalled"))
+
+    assert await desk._snapshot("wallstcn", fetch) == []
+
+    client.set.assert_any_await("cndesk:wallstcn:poll", True, ttl=600)

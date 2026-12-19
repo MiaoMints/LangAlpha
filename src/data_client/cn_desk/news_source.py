@@ -76,6 +76,14 @@ _DUP_CONTAINMENT = 0.82
 _DUP_MIN_SHINGLES = 8
 _PANEWS = "https://www.panewslab.com/zh/rss/newsflash.xml"
 
+# A source that is returning an authentication/rate-limit response is unlikely
+# to recover on the next poll. Keep its last good snapshot and stop retrying it
+# aggressively. Network timeouts are shorter because the source may recover,
+# while still avoiding a request every minute when the endpoint is down.
+_AUTH_COOLDOWN_SECONDS = 6 * 60 * 60
+_RATE_LIMIT_COOLDOWN_SECONDS = 60 * 60
+_TRANSIENT_COOLDOWN_SECONDS = 10 * 60
+
 
 def _east_url(page: int) -> str:
     return (
@@ -187,6 +195,40 @@ def _plain(text: str) -> str:
 _Rows = list[dict[str, Any]]
 
 
+def _failure_cooldown(exc: Exception, interval: int) -> tuple[int, str]:
+    """Return a shared cooldown for an upstream failure.
+
+    The lease lives in Redis, so this policy applies to the request path and
+    background poller together. ``Retry-After`` remains authoritative for a
+    longer server-requested delay.
+    """
+    delay = max(interval, 120)
+    reason = type(exc).__name__
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        reason = f"HTTP {status}"
+        if status in (401, 403):
+            delay = max(delay, _AUTH_COOLDOWN_SECONDS)
+        elif status == 429:
+            delay = max(delay, _RATE_LIMIT_COOLDOWN_SECONDS)
+        if "Retry-After" in exc.response.headers:
+            from src.data_client.fmp.fmp_client import _retry_after
+
+            retry = _retry_after(exc.response.headers.get("Retry-After"))
+            delay = max(delay, math.ceil(retry or 0))
+    elif isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+        ),
+    ):
+        delay = max(delay, _TRANSIENT_COOLDOWN_SECONDS)
+    return delay, reason
+
+
 async def _snapshot(
     name: str, fetch: Callable[..., Awaitable[_Rows]], *args: Any, interval: int = 45
 ) -> _Rows:
@@ -206,18 +248,7 @@ async def _snapshot(
         if not rows:
             raise ValueError("empty feed")
     except Exception as exc:  # noqa: BLE001 - isolate each external feed
-        reason = type(exc).__name__
-        delay = max(interval, 120)
-        if isinstance(exc, httpx.HTTPStatusError):
-            status = exc.response.status_code
-            reason = f"HTTP {status}"
-            if status in (401, 403, 429):
-                delay = max(delay, 900)
-            if "Retry-After" in exc.response.headers:
-                from src.data_client.fmp.fmp_client import _retry_after
-
-                retry = _retry_after(exc.response.headers.get("Retry-After"))
-                delay = max(delay, math.ceil(retry or 0))
+        delay, reason = _failure_cooldown(exc, interval)
         await cache.set(lease, True, ttl=delay)
         cached = await cache.get(key) or []
         logger.warning(

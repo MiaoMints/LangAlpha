@@ -369,3 +369,35 @@ async def test_a_run_now_keeps_the_computer_it_was_checked_on_with_its_firing(
     assert mock_exec_db.create_execution.await_args.kwargs["checked_computer_id"] == "computer-1"
     scheduler.dispatch.assert_called_once()
     assert "checked_computer_id" not in scheduler.dispatch.call_args.kwargs
+
+
+@pytest.mark.asyncio
+@patch(f"{_LIFECYCLE}.exec_db")
+@patch(f"{_LIFECYCLE}.auto_db")
+async def test_an_overlapping_dynamic_trigger_is_coalesced(
+    mock_auto_db, mock_exec_db
+):
+    """A sentinel signal reuses an active recurring run instead of queuing a
+    second firing behind the fixed schedule."""
+    mock_auto_db.get_automation = AsyncMock(return_value=_row(
+        status="active",
+        thread_strategy="new",
+        metadata={"prune_previous_threads": True},
+    ))
+    mock_exec_db.get_unsettled_execution = AsyncMock(return_value={
+        "automation_execution_id": "running-exec",
+        "status": "running",
+    })
+    scheduler = MagicMock(server_id="server-1")
+
+    with patch(f"{_LIFECYCLE}.AutomationScheduler.get_instance", return_value=scheduler):
+        result = await lifecycle.trigger_automation(AUTOMATION_ID, OWNER)
+
+    assert result == {
+        "execution_id": "running-exec",
+        "automation_id": AUTOMATION_ID,
+        "status": "coalesced",
+        "coalesced": True,
+    }
+    mock_exec_db.create_execution.assert_not_called()
+    scheduler.dispatch.assert_not_called()
